@@ -14,6 +14,20 @@ Pegasus is not an API wrapper. It works through real browser sessions using your
 
 ---
 
+## Screenshots
+
+![Pegasus screenshot 1](screenshot/1.png)
+![Pegasus screenshot 2](screenshot/2.png)
+![Pegasus screenshot 3](screenshot/3.png)
+![Pegasus screenshot 4](screenshot/4.png)
+![Pegasus screenshot 5](screenshot/5.png)
+![Pegasus screenshot 6](screenshot/6.png)
+![Pegasus screenshot 7](screenshot/7.png)
+![Pegasus screenshot 8](screenshot/8.png)
+![Pegasus screenshot 9](screenshot/9.png)
+
+---
+
 ## Why this exists
 
 Most AI work is still trapped inside one chat tab.
