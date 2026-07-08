@@ -45,17 +45,14 @@ That is the point, and also the trade-off: it can reach tools that may not share
 
 ## Download
 
-Pegasus is intended to ship as a macOS `.dmg` through GitHub Releases.
-
-**Current reality:** the repository can build a DMG locally, but a local file path such as `build/release/Pegasus.dmg` is not automatically downloadable from GitHub. To make the app downloadable, a built `.dmg` needs to be attached to a GitHub Release.
-
-Once a release has been published, it should be available here:
+Pegasus is available as a macOS `.dmg` through GitHub Releases.
 
 <p>
-  <a href="https://github.com/SirPrizeNZ/pegasus/releases/latest"><strong>Download the latest Pegasus release</strong></a>
+  <a href="https://github.com/SirPrizeNZ/pegasus/releases/download/v1.0/Pegasus-v1.0.dmg"><strong>Download Pegasus v1.0 (.dmg)</strong></a>
 </p>
 
-If that page does not show a `.dmg`, no public binary has been attached yet. Build from source instead.
+Or view the [latest release page](https://github.com/SirPrizeNZ/pegasus/releases/latest).
+
 
 ---
 
