@@ -1,0 +1,54 @@
+{
+  "provider": "zai",
+  "source_file": "Z.ai - Advanced AI Chatbot & Agent powered by GLM-5.2.html",
+  "version": 2,
+  "basis": "complete-pages.zip static DOM audit",
+  "lastVerifiedStatic": "2026-06-30",
+  "mode": "assist_not_unattended",
+  "dismiss_js": "let dialogs = document.querySelectorAll('div[role=\"dialog\"], .ant-modal, .el-dialog, .modal, div.dialog-container'); if (dialogs.length) { let btns = dialogs[0].querySelectorAll('button'); if (btns.length > 0) btns[0].click(); }",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "#chat-input",
+      "textarea#chat-input[placeholder=\"Send a Message\"]"
+    ],
+    "notes": "Clear textarea id found."
+  },
+  "send": {
+    "confidence": "green_after_text",
+    "selectors": [
+      "#send-message-button",
+      "div[aria-label=\"Send Message\"] #send-message-button"
+    ],
+    "fallback": "Press Enter/Return. Detect disabled class before clicking."
+  },
+  "capture": {
+    "confidence": "green",
+    "selectors": [
+      "button.copy-response-button",
+      "div[aria-label=\"Copy\"] button.copy-response-button"
+    ],
+    "extract_text_js": "Array.from(document.querySelectorAll('div[id^=\"message-\"]')).pop()?.innerText || ''",
+    "strategy": "Use copy-response-button only. Avoid generic div[aria-label='Copy'] because user-message copy wrappers also exist.",
+    "container": "button.copy-response-button",
+    "static_evidence": "Assistant response has button.copy-response-button inside div[aria-label='Copy']; user message copy lacks copy-response-button."
+  },
+  "interruptions": [
+    {
+      "name": "chat captcha trigger",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "captcha element",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "subscription/new product overlay",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

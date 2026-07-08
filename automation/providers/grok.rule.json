@@ -1,0 +1,56 @@
+{
+  "provider": "grok",
+  "source_file": "Hello Chatbot Test - Grok.html",
+  "version": 2,
+  "basis": "complete-pages.zip static DOM audit",
+  "lastVerifiedStatic": "2026-06-30",
+  "mode": "assist_not_unattended",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "div[aria-label=\"Ask Grok anything\"][role=\"textbox\"][contenteditable=\"true\"]",
+      ".tiptap.ProseMirror[contenteditable=\"true\"][aria-label=\"Ask Grok anything\"]"
+    ],
+    "notes": "Stable aria-label found."
+  },
+  "send": {
+    "confidence": "amber",
+    "selectors": [
+      "button[aria-label^=\"Submit\"]",
+      "button[aria-label*=\"Send\"]",
+      "button[type=\"submit\"]"
+    ],
+    "fallback": "Press Enter/Return after focusing composer."
+  },
+  "capture": {
+    "confidence": "amber",
+    "copy_indicates_completion": true,
+    "selectors": [
+      "#last-reply-container button[aria-label=\"Copy\"]",
+      "#last-reply-container .action-buttons button[aria-label=\"Copy\"]",
+      "button[aria-label=\"Copy\"]"
+    ],
+    "extract_text_js": "Array.from(document.querySelectorAll('[data-testid=\"grokResponse\"]')).pop()?.innerText || ''",
+    "strategy": "Prefer #last-reply-container scoped selector. Hover/focus #last-reply-container first, then click Copy. If multiple, click the last visible/enabled one.",
+    "container": "[data-testid=\"grokResponse\"]",
+    "static_evidence": "Copy button lives inside #last-reply-container > response action-buttons. The saved class includes last-response visibility."
+  },
+  "interruptions": [
+    {
+      "name": "cookie/privacy centre",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "rate limit",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "subscription upsell",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

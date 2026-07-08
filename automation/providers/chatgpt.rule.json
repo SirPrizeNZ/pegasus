@@ -1,0 +1,55 @@
+{
+  "provider": "chatgpt",
+  "source_file": "Test Success.html",
+  "version": 2,
+  "basis": "complete-pages.zip static DOM audit",
+  "lastVerifiedStatic": "2026-06-30",
+  "mode": "assist_not_unattended",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "#prompt-textarea[contenteditable=\"true\"]",
+      "div[role=\"textbox\"][aria-label=\"Chat with ChatGPT\"][contenteditable=\"true\"]",
+      "textarea[name=\"prompt-textarea\"][aria-label=\"Chat with ChatGPT\"]"
+    ],
+    "notes": "Composer saved in completed page. Send button appears as voice button when empty; after paste, prefer Enter or re-query submit button."
+  },
+  "send": {
+    "confidence": "amber",
+    "selectors": [
+      "button[data-testid=\"send-button\"]",
+      "button[aria-label=\"Send prompt\"]",
+      "button[type=\"submit\"]"
+    ],
+    "fallback": "Press Enter/Return after focusing #prompt-textarea."
+  },
+  "capture": {
+    "confidence": "green",
+    "copy_indicates_completion": true,
+    "selectors": [
+      "button[data-testid=\"copy-turn-action-button\"][aria-label=\"Copy response\"]",
+      "section[data-testid^=\"conversation-turn-\"] button[data-testid=\"copy-turn-action-button\"][aria-label=\"Copy response\"]"
+    ],
+    "strategy": "Query all Copy response buttons and click the last one. Avoid aria-label='Copy message' because that copies the user prompt.",
+    "container": "section[data-testid^=\"conversation-turn-\"]",
+    "static_evidence": "Assistant copy button exists with aria-label='Copy response' and data-testid='copy-turn-action-button'. User prompt copy button is separately labelled 'Copy message'."
+  },
+  "interruptions": [
+    {
+      "name": "login modal",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "rate limit / soft limit",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "cookie banner",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

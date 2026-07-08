@@ -1,0 +1,110 @@
+{
+  "provider": "gemini",
+  "version": 2,
+  "source": "Ready For Problem Solving - Google Gemini.html",
+  "last_static_audit": "2026-06-30",
+  "status": "amber_green",
+  "open": {
+    "url": "https://gemini.google.com/app",
+    "requires_login": true,
+    "manual_login_policy": "pause_if_login_or_account_chooser"
+  },
+  "input": {
+    "confidence": "green",
+    "primary": "div.ql-editor[contenteditable=\"true\"][role=\"textbox\"][aria-label=\"Enter a prompt for Gemini\"]",
+    "fallbacks": [
+      "div[aria-label=\"Enter a prompt for Gemini\"][contenteditable=\"true\"]",
+      "rich-textarea[enterkeyhint=\"send\"] div[contenteditable=\"true\"][role=\"textbox\"]",
+      "[data-test-id=\"textarea-wrapper\"] div[contenteditable=\"true\"]"
+    ],
+    "notes": [
+      "Quill editor, not textarea.",
+      "Prefer real clipboard paste into focused editor.",
+      "After paste, wait briefly for microphone button to become send button."
+    ]
+  },
+  "send": {
+    "confidence": "amber",
+    "requires_user_approval": true,
+    "primary_after_paste_candidates": [
+      "button[aria-label=\"Send message\"]",
+      "button[aria-label=\"Send\"]",
+      "gem-icon-button[arialabel=\"Send\"] button",
+      "gem-icon-button[arialabel*=\"Send\" i] button",
+      "button:has(mat-icon[data-mat-icon-name=\"send\"])",
+      "button:has(mat-icon[fonticon=\"send\"])"
+    ],
+    "fallback": {
+      "type": "keyboard",
+      "keys": "Enter",
+      "reason": "rich-textarea has enterkeyhint=send"
+    },
+    "empty_state_note": "Saved completed page showed Microphone button because input was empty; do not treat Microphone as send."
+  },
+  "generation": {
+    "confidence": "amber",
+    "timeout_seconds": 180,
+    "finished_when_all": [
+      "latest model-response exists",
+      "latest model-response contains copy-button data-test-id=copy-button",
+      "response text stable for 3 seconds",
+      "no visible stop/cancel generation control"
+    ],
+    "copy_button_probe_js": "Array.from(document.querySelectorAll('model-response')).at(-1)?.querySelector('copy-button gem-icon-button[data-test-id=\"copy-button\"] button[aria-label=\"Copy\"]')"
+  },
+  "capture": {
+    "confidence": "green",
+    "copy_indicates_completion": true,
+    "selectors": [
+      "copy-button gem-icon-button[data-test-id=\"copy-button\"] button[aria-label=\"Copy\"]"
+    ],
+    "strategy": "click_native_copy_button_then_read_os_clipboard",
+    "primary_js": "Array.from(document.querySelectorAll('model-response')).at(-1)?.querySelector('copy-button gem-icon-button[data-test-id=\"copy-button\"][gemtooltip=\"Copy response\"] button[aria-label=\"Copy\"]')?.click()",
+    "extract_text_js": "Array.from(document.querySelectorAll('model-response')).pop()?.innerText || ''",
+    "fallback_js": "Array.from(document.querySelectorAll('copy-button gem-icon-button[data-test-id=\"copy-button\"] button[aria-label=\"Copy\"]')).at(-1)?.click()",
+    "avoid_selectors": [
+      "gem-icon-button[data-test-id=\"prompt-copy-button\"] button[aria-label=\"Copy prompt\"]",
+      "button[aria-label=\"Copy prompt\"]"
+    ],
+    "validation": [
+      "clipboard_changed",
+      "clipboard_non_empty",
+      "clipboard_not_equal_to_prompt",
+      "clipboard_length_above_minimum"
+    ]
+  },
+  "response_container": {
+    "primary": "model-response",
+    "latest_strategy": "Array.from(document.querySelectorAll('model-response')).at(-1)"
+  },
+  "interruptions": [
+    {
+      "name": "login_or_account_chooser",
+      "detect_text_contains": [
+        "Sign in",
+        "Choose an account",
+        "Use another account"
+      ],
+      "action": "pause_manual"
+    },
+    {
+      "name": "upgrade_or_quota",
+      "detect_text_contains": [
+        "Upgrade",
+        "limit",
+        "quota",
+        "Gemini Advanced"
+      ],
+      "action": "pause_manual"
+    },
+    {
+      "name": "network_or_generation_error",
+      "detect_text_contains": [
+        "Something went wrong",
+        "Try again",
+        "Regenerate"
+      ],
+      "action": "pause_manual"
+    }
+  ]
+}

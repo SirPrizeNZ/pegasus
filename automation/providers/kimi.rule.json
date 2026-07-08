@@ -1,0 +1,53 @@
+{
+  "provider": "kimi",
+  "source_file": "test - Kimi.html",
+  "version": 2,
+  "basis": "complete-pages.zip static DOM audit",
+  "lastVerifiedStatic": "2026-06-30",
+  "mode": "assist_not_unattended",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "div.chat-input-editor[role=\"textbox\"][contenteditable=\"true\"]",
+      "div[role=\"textbox\"][contenteditable=\"true\"]"
+    ],
+    "notes": "Clear contenteditable composer found."
+  },
+  "send": {
+    "confidence": "amber",
+    "selectors": [
+      "div.send-button-container:not(.disabled)",
+      "div.send-button-container",
+      "svg.send-icon"
+    ],
+    "fallback": "Press Enter/Return after focusing composer."
+  },
+  "capture": {
+    "confidence": "amber",
+    "selectors": [
+      ".segment-assistant .segment-assistant-actions-content .icon-button:has(svg[name=\"Copy\"])",
+      ".segment-assistant svg[name=\"Copy\"]"
+    ],
+    "strategy": "Locate last .segment-assistant, then within .segment-assistant-actions-content click the .icon-button containing svg[name='Copy']. User copy is a text button under .segment-user-actions; do not use generic text 'Copy'.",
+    "container": ".segment.segment-assistant",
+    "static_evidence": "User message has text button 'Copy'. Assistant message has SVG icon name='Copy' inside .segment-assistant-actions-content .icon-button."
+  },
+  "interruptions": [
+    {
+      "name": "captcha assets present",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "high demand / model switch banner",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "upgrade prompt",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

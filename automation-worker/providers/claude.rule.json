@@ -1,0 +1,52 @@
+{
+  "provider": "claude",
+  "source_file": "Test - Claude.html",
+  "version": 2,
+  "basis": "complete-pages.zip static DOM audit",
+  "lastVerifiedStatic": "2026-06-30",
+  "mode": "assist_not_unattended",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "div[data-testid=\"chat-input\"][aria-label=\"Write your prompt to Claude\"][contenteditable=\"true\"]",
+      "div[role=\"textbox\"][aria-label=\"Write your prompt to Claude\"]"
+    ],
+    "notes": "Stable data-testid and aria-label found."
+  },
+  "send": {
+    "confidence": "amber",
+    "selectors": [
+      "button[aria-label*=\"Send\"]",
+      "button[type=\"submit\"]"
+    ],
+    "fallback": "Press Enter/Return after focusing composer."
+  },
+  "capture": {
+    "confidence": "green",
+    "selectors": [
+      "button[data-testid=\"action-bar-copy\"][aria-label=\"Copy\"]:not([tabindex=\"-1\"])",
+      "div[aria-label=\"Message actions\"][role=\"toolbar\"] button[data-testid=\"action-bar-copy\"][aria-label=\"Copy\"]"
+    ],
+    "strategy": "Query visible/enabled action-bar-copy buttons and click the last one. Claude marks inactive copies tabindex=-1; active/latest copy in saved page is tabindex=0.",
+    "container": "div[aria-label=\"Message actions\"][role=\"toolbar\"]",
+    "static_evidence": "Claude has two action-bar-copy buttons. Earlier copy is tabindex=-1; latest visible action bar copy is tabindex=0."
+  },
+  "interruptions": [
+    {
+      "name": "free message exhaustion",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "model unavailable banner",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "upgrade modal",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

@@ -1,0 +1,457 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		038ED6A56782830D7C94F595 /* SessionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E77717BF2F76AEAC9D3D1A8 /* SessionStore.swift */; };
+		0D56C735A1E89AEE3BE36572 /* pegasus_mac_lockup_stacked_white_2048w.png in Resources */ = {isa = PBXBuildFile; fileRef = 73A4547FF5E9AF5A6683CAA6 /* pegasus_mac_lockup_stacked_white_2048w.png */; };
+		1C1487D71CA09C34E89B57D3 /* CouncilModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49F8A787689CB038AB4EDBEB /* CouncilModels.swift */; };
+		43FAB44C69BDAD7882786027 /* AutomationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6469A9C4E98283158D2271CE /* AutomationBridge.swift */; };
+		550E9D91D432FFA9A7C43A49 /* pegasus_mark_white_transparent.png in Resources */ = {isa = PBXBuildFile; fileRef = 7E816CA0942AFFB1CBFF2203 /* pegasus_mark_white_transparent.png */; };
+		5916E6C01082D1271D072621 /* PegasusApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 297450B64455D95AEF2EBAA9 /* PegasusApp.swift */; };
+		634DFFD5EF81147A8B81E31E /* CanvasZoomMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AD326E67787A08381FB30DC /* CanvasZoomMath.swift */; };
+		6846E03E86F1453278D89087 /* Colours.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DF3BBA664AB2C1E6CB96686 /* Colours.swift */; };
+		717CF324DB2A4CBB179824AF /* AppShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91FB7584A9BEBB1340940FB8 /* AppShellView.swift */; };
+		77BC46DAEADAC0E31A050161 /* JSONExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCEC626E783C6F16686C157E /* JSONExporter.swift */; };
+		81F94B652405E2DA38F31E1B /* AutomationResult.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F6323700736D15B9B9E9814 /* AutomationResult.swift */; };
+		841BCE0ED9017D267035D905 /* ProviderRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA06FBCB60198C19B00CD6AE /* ProviderRegistry.swift */; };
+		958873A4680BF486CECC7A8D /* MarkdownExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DCD95B67395079530DBE7AE /* MarkdownExporter.swift */; };
+		975F1CB8D6413AB1A07C7C83 /* Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = 5A598D91EF4730D196FB9223 /* Info.plist */; };
+		B04274E6946BDBB44346EFBD /* bg.png in Resources */ = {isa = PBXBuildFile; fileRef = 39BF868ED6039585A76BBDCD /* bg.png */; };
+		C89D62E226B10162735EB19C /* Spacing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 384A2BB8B586BAA1FA14CAFB /* Spacing.swift */; };
+		C9EF27BF7E0FB8D24BC46A09 /* automation in Resources */ = {isa = PBXBuildFile; fileRef = F30F3F53D3703B157BF788B1 /* automation */; };
+		CFCCEE5A566B13C0F3A54E79 /* AutomationCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BFCAD6194A54F9FAEC54845 /* AutomationCommand.swift */; };
+		E941876579A5C691729EFE73 /* automation-worker in Resources */ = {isa = PBXBuildFile; fileRef = 7300A4D3EEDBD397B1B9501E /* automation-worker */; };
+		F8398976E74B7193E04589C4 /* ProviderRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EA35FEDFBE1B9CDA5646D1F /* ProviderRule.swift */; };
+		FA5EDCA14D5DC0EE08C33C3C /* pegasus_mac_lockup_white_2048w.png in Resources */ = {isa = PBXBuildFile; fileRef = 37A5E86BCB340A27E733D9F3 /* pegasus_mac_lockup_white_2048w.png */; };
+		FCE1B7253A3EF17A70AB84B8 /* Typography.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04FA39D587720112DA2A0365 /* Typography.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		04FA39D587720112DA2A0365 /* Typography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Typography.swift; sourceTree = "<group>"; };
+		1BFCAD6194A54F9FAEC54845 /* AutomationCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationCommand.swift; sourceTree = "<group>"; };
+		1DCD95B67395079530DBE7AE /* MarkdownExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownExporter.swift; sourceTree = "<group>"; };
+		1F6323700736D15B9B9E9814 /* AutomationResult.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationResult.swift; sourceTree = "<group>"; };
+		23160F64922C7996BAE9CF7E /* Pegasus.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Pegasus.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		297450B64455D95AEF2EBAA9 /* PegasusApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PegasusApp.swift; sourceTree = "<group>"; };
+		37A5E86BCB340A27E733D9F3 /* pegasus_mac_lockup_white_2048w.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = pegasus_mac_lockup_white_2048w.png; sourceTree = "<group>"; };
+		384A2BB8B586BAA1FA14CAFB /* Spacing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Spacing.swift; sourceTree = "<group>"; };
+		39BF868ED6039585A76BBDCD /* bg.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = bg.png; sourceTree = "<group>"; };
+		49F8A787689CB038AB4EDBEB /* CouncilModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CouncilModels.swift; sourceTree = "<group>"; };
+		4DF3BBA664AB2C1E6CB96686 /* Colours.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Colours.swift; sourceTree = "<group>"; };
+		5A598D91EF4730D196FB9223 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		6469A9C4E98283158D2271CE /* AutomationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomationBridge.swift; sourceTree = "<group>"; };
+		7300A4D3EEDBD397B1B9501E /* automation-worker */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "automation-worker"; sourceTree = SOURCE_ROOT; };
+		73A4547FF5E9AF5A6683CAA6 /* pegasus_mac_lockup_stacked_white_2048w.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = pegasus_mac_lockup_stacked_white_2048w.png; sourceTree = "<group>"; };
+		7E816CA0942AFFB1CBFF2203 /* pegasus_mark_white_transparent.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = pegasus_mark_white_transparent.png; sourceTree = "<group>"; };
+		8AD326E67787A08381FB30DC /* CanvasZoomMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CanvasZoomMath.swift; sourceTree = "<group>"; };
+		8EA35FEDFBE1B9CDA5646D1F /* ProviderRule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderRule.swift; sourceTree = "<group>"; };
+		91FB7584A9BEBB1340940FB8 /* AppShellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppShellView.swift; sourceTree = "<group>"; };
+		9E77717BF2F76AEAC9D3D1A8 /* SessionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStore.swift; sourceTree = "<group>"; };
+		AA06FBCB60198C19B00CD6AE /* ProviderRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderRegistry.swift; sourceTree = "<group>"; };
+		BCEC626E783C6F16686C157E /* JSONExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONExporter.swift; sourceTree = "<group>"; };
+		F30F3F53D3703B157BF788B1 /* automation */ = {isa = PBXFileReference; lastKnownFileType = folder; path = automation; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0C1E128388ED83BD5730F15E /* AutomationBridge */ = {
+			isa = PBXGroup;
+			children = (
+				6469A9C4E98283158D2271CE /* AutomationBridge.swift */,
+				1BFCAD6194A54F9FAEC54845 /* AutomationCommand.swift */,
+				1F6323700736D15B9B9E9814 /* AutomationResult.swift */,
+			);
+			path = AutomationBridge;
+			sourceTree = "<group>";
+		};
+		149C85C5E881B80291A54A46 /* Stores */ = {
+			isa = PBXGroup;
+			children = (
+				9E77717BF2F76AEAC9D3D1A8 /* SessionStore.swift */,
+			);
+			path = Stores;
+			sourceTree = "<group>";
+		};
+		2D14A852A2C202C77DA431A4 = {
+			isa = PBXGroup;
+			children = (
+				F30F3F53D3703B157BF788B1 /* automation */,
+				7300A4D3EEDBD397B1B9501E /* automation-worker */,
+				E7787232A56D21A54379A401 /* App */,
+				4271AFC7EF936DB30B737125 /* logo */,
+				99B51914253B29D8141CDCCA /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		4271AFC7EF936DB30B737125 /* logo */ = {
+			isa = PBXGroup;
+			children = (
+				39BF868ED6039585A76BBDCD /* bg.png */,
+				D4588DDC598E4852D16C74E7 /* 01_master */,
+				875B38728A72166AF0D4CFC2 /* 04_mac_app */,
+			);
+			name = logo;
+			path = ../logo;
+			sourceTree = "<group>";
+		};
+		4933483ED8759580189C2687 /* DesignSystem */ = {
+			isa = PBXGroup;
+			children = (
+				4DF3BBA664AB2C1E6CB96686 /* Colours.swift */,
+				384A2BB8B586BAA1FA14CAFB /* Spacing.swift */,
+				04FA39D587720112DA2A0365 /* Typography.swift */,
+			);
+			path = DesignSystem;
+			sourceTree = "<group>";
+		};
+		5008FC7639D491B4C552F28F /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				91FB7584A9BEBB1340940FB8 /* AppShellView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		609D7AA6464B5F0F6818D01F /* Export */ = {
+			isa = PBXGroup;
+			children = (
+				BCEC626E783C6F16686C157E /* JSONExporter.swift */,
+				1DCD95B67395079530DBE7AE /* MarkdownExporter.swift */,
+			);
+			path = Export;
+			sourceTree = "<group>";
+		};
+		875B38728A72166AF0D4CFC2 /* 04_mac_app */ = {
+			isa = PBXGroup;
+			children = (
+				73A4547FF5E9AF5A6683CAA6 /* pegasus_mac_lockup_stacked_white_2048w.png */,
+				37A5E86BCB340A27E733D9F3 /* pegasus_mac_lockup_white_2048w.png */,
+			);
+			path = 04_mac_app;
+			sourceTree = "<group>";
+		};
+		99B51914253B29D8141CDCCA /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				23160F64922C7996BAE9CF7E /* Pegasus.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B0435DD383B83E5D4492DE34 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				8AD326E67787A08381FB30DC /* CanvasZoomMath.swift */,
+				49F8A787689CB038AB4EDBEB /* CouncilModels.swift */,
+				AA06FBCB60198C19B00CD6AE /* ProviderRegistry.swift */,
+				8EA35FEDFBE1B9CDA5646D1F /* ProviderRule.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		D4588DDC598E4852D16C74E7 /* 01_master */ = {
+			isa = PBXGroup;
+			children = (
+				7E816CA0942AFFB1CBFF2203 /* pegasus_mark_white_transparent.png */,
+			);
+			path = 01_master;
+			sourceTree = "<group>";
+		};
+		E7787232A56D21A54379A401 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				EC17E77CC1BA052AFACD76B4 /* Pegasus */,
+			);
+			name = App;
+			path = .;
+			sourceTree = "<group>";
+		};
+		EC17E77CC1BA052AFACD76B4 /* Pegasus */ = {
+			isa = PBXGroup;
+			children = (
+				5A598D91EF4730D196FB9223 /* Info.plist */,
+				297450B64455D95AEF2EBAA9 /* PegasusApp.swift */,
+				0C1E128388ED83BD5730F15E /* AutomationBridge */,
+				4933483ED8759580189C2687 /* DesignSystem */,
+				609D7AA6464B5F0F6818D01F /* Export */,
+				B0435DD383B83E5D4492DE34 /* Models */,
+				149C85C5E881B80291A54A46 /* Stores */,
+				5008FC7639D491B4C552F28F /* Views */,
+			);
+			path = Pegasus;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		09DB2717421C9D839AF66D35 /* Pegasus */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 35A16AE7F9D098287F05632E /* Build configuration list for PBXNativeTarget "Pegasus" */;
+			buildPhases = (
+				C579188BF18CE462F4526311 /* Sources */,
+				5C3C744F2C089A5886A1F5B1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Pegasus;
+			packageProductDependencies = (
+			);
+			productName = Pegasus;
+			productReference = 23160F64922C7996BAE9CF7E /* Pegasus.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C3911E056C804ED2A113EE13 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 4CBBDE4733F610DDC64FEE76 /* Build configuration list for PBXProject "Pegasus" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 2D14A852A2C202C77DA431A4;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 99B51914253B29D8141CDCCA /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				09DB2717421C9D839AF66D35 /* Pegasus */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		5C3C744F2C089A5886A1F5B1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				975F1CB8D6413AB1A07C7C83 /* Info.plist in Resources */,
+				C9EF27BF7E0FB8D24BC46A09 /* automation in Resources */,
+				E941876579A5C691729EFE73 /* automation-worker in Resources */,
+				B04274E6946BDBB44346EFBD /* bg.png in Resources */,
+				0D56C735A1E89AEE3BE36572 /* pegasus_mac_lockup_stacked_white_2048w.png in Resources */,
+				FA5EDCA14D5DC0EE08C33C3C /* pegasus_mac_lockup_white_2048w.png in Resources */,
+				550E9D91D432FFA9A7C43A49 /* pegasus_mark_white_transparent.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C579188BF18CE462F4526311 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				717CF324DB2A4CBB179824AF /* AppShellView.swift in Sources */,
+				43FAB44C69BDAD7882786027 /* AutomationBridge.swift in Sources */,
+				CFCCEE5A566B13C0F3A54E79 /* AutomationCommand.swift in Sources */,
+				81F94B652405E2DA38F31E1B /* AutomationResult.swift in Sources */,
+				634DFFD5EF81147A8B81E31E /* CanvasZoomMath.swift in Sources */,
+				6846E03E86F1453278D89087 /* Colours.swift in Sources */,
+				1C1487D71CA09C34E89B57D3 /* CouncilModels.swift in Sources */,
+				77BC46DAEADAC0E31A050161 /* JSONExporter.swift in Sources */,
+				958873A4680BF486CECC7A8D /* MarkdownExporter.swift in Sources */,
+				5916E6C01082D1271D072621 /* PegasusApp.swift in Sources */,
+				841BCE0ED9017D267035D905 /* ProviderRegistry.swift in Sources */,
+				F8398976E74B7193E04589C4 /* ProviderRule.swift in Sources */,
+				038ED6A56782830D7C94F595 /* SessionStore.swift in Sources */,
+				C89D62E226B10162735EB19C /* Spacing.swift in Sources */,
+				FCE1B7253A3EF17A70AB84B8 /* Typography.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		98E178B29215AEA578421577 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Pegasus/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.Pegasus;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		AC1511A995AA015DF584E8D5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		AF49281A4AFB67EE26B6EF4D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Pegasus/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.Pegasus;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		CB3E1D88B618F08F7D9A4DF7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		35A16AE7F9D098287F05632E /* Build configuration list for PBXNativeTarget "Pegasus" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AF49281A4AFB67EE26B6EF4D /* Debug */,
+				98E178B29215AEA578421577 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		4CBBDE4733F610DDC64FEE76 /* Build configuration list for PBXProject "Pegasus" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC1511A995AA015DF584E8D5 /* Debug */,
+				CB3E1D88B618F08F7D9A4DF7 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = C3911E056C804ED2A113EE13 /* Project object */;
+}

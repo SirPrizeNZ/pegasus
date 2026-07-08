@@ -1,0 +1,53 @@
+{
+  "provider": "deepseek",
+  "source_file": "Test received - DeepSeek.html",
+  "version": 2,
+  "basis": "complete-pages.zip static DOM audit",
+  "lastVerifiedStatic": "2026-06-30",
+  "mode": "assist_not_unattended",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "textarea[name=\"search\"][placeholder=\"Message DeepSeek\"]",
+      "textarea[placeholder=\"Message DeepSeek\"]"
+    ],
+    "notes": "Clear textarea found."
+  },
+  "send": {
+    "confidence": "amber",
+    "selectors": [
+      "div[role=\"button\"].ds-button--primary",
+      "button[type=\"submit\"]"
+    ],
+    "fallback": "Press Enter/Return after focusing textarea."
+  },
+  "capture": {
+    "confidence": "amber",
+    "selectors": [
+      "div.ds-message div[role=\"button\"].ds-button.ds-button--iconLabelTertiary"
+    ],
+    "primary_js": "(() => { const msgs = Array.from(document.querySelectorAll('div.ds-message')); const lastAssistant = msgs.filter(m => m.querySelector('.ds-assistant-message-main-content')).pop(); if (!lastAssistant) return false; const buttons = Array.from((lastAssistant.parentElement || document).querySelectorAll('div[role=\"button\"].ds-button.ds-button--iconLabelTertiary')); const copyButton = buttons[0]; if (!copyButton) return false; copyButton.click(); return true; })()",
+    "extract_text_js": "Array.from(document.querySelectorAll('div.ds-assistant-message-main-content')).pop()?.innerText || ''",
+    "strategy": "Find the first tertiary icon button in the last assistant action row. Static SVG shape indicates the first action is copy.",
+    "container": "div.ds-message",
+    "static_evidence": "The sibling action row contains five icon buttons; the first SVG path matches copy-style overlapping rectangles. No aria-label is present."
+  },
+  "interruptions": [
+    {
+      "name": "cf-turnstile marker present in saved HTML",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "login/checkpoint",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "quota",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

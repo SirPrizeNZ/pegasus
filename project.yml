@@ -1,0 +1,34 @@
+name: Pegasus
+options:
+  bundleIdPrefix: com.local
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  Pegasus:
+    type: application
+    platform: macOS
+    sources:
+      - path: App/Pegasus
+      - path: /Users/x/Documents/Pegasus/automation
+        type: folder
+        buildPhase: resources
+      - path: /Users/x/Documents/Pegasus/logo/01_master/pegasus_mark_white_transparent.png
+        buildPhase: resources
+      - path: /Users/x/Documents/Pegasus/logo/04_mac_app/pegasus_mac_lockup_white_2048w.png
+        buildPhase: resources
+      - path: /Users/x/Documents/Pegasus/logo/04_mac_app/pegasus_mac_lockup_stacked_white_2048w.png
+        buildPhase: resources
+      - path: /Users/x/Documents/Pegasus/logo/bg.png
+        buildPhase: resources
+      - path: /Users/x/Documents/Pegasus/automation-worker
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.Pegasus
+        INFOPLIST_FILE: Pegasus/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
