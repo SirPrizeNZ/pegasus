@@ -61,14 +61,6 @@ If that page does not show a `.dmg`, no public binary has been attached yet. Bui
 
 ## Screenshots
 
-### Hero workspace
-
-<p align="center">
-  <img src="screenshot/8.png" alt="Pegasus hero workspace" width="100%">
-</p>
-
-### Interface gallery
-
 <table>
   <tr>
     <td><img src="screenshot/1.png" alt="Pegasus start screen"></td>
