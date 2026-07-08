@@ -1,7 +1,5 @@
-# Pegasus
-
 <p align="center">
-  <img src="logo/04_mac_app/pegasus_mac_lockup_stacked_white_2048w.png" alt="Pegasus logo" width="340">
+  <img src="logo/04_mac_app/pegasus_mac_lockup_stacked_white_2048w.png" alt="Pegasus logo" width="560">
 </p>
 
 <p align="center">
@@ -119,7 +117,7 @@ Pegasus explores a better pattern:
 
 > Treat multiple AI assistants as a live reasoning panel, not isolated chat tabs.
 
-The goal is not just speed. The goal is stronger thinking loops: compare, branch, select, refine, and continue.
+The goal is stronger thinking loops: compare, branch, select, refine, and continue.
 
 ---
 
@@ -192,20 +190,6 @@ This means Pegasus does not need provider API keys. It also means it is only as 
 
 ---
 
-## Design direction
-
-Pegasus is deliberately built as a desktop workspace, not a chatbot clone.
-
-Core interface ideas:
-
-- **Left-side reader:** focused output reading and prompt composition.
-- **Right-side canvas:** visual map of prompts, branches, retries, and model outputs.
-- **Figma-like movement:** pan around the reasoning tree instead of scrolling one linear transcript.
-- **Native macOS finish:** SwiftUI, dark interface, high-density layout, rounded panels, visual hierarchy.
-- **Branch-first thinking:** every useful response can become input for the next step.
-
----
-
 ## Requirements
 
 - macOS 13+
@@ -261,24 +245,6 @@ The build script may also install the app into:
 
 ---
 
-## Making the DMG downloadable
-
-GitHub does not automatically expose local build outputs as downloads.
-
-To publish a downloadable Pegasus DMG:
-
-1. Run the build script locally.
-2. Confirm `build/release/Pegasus.dmg` exists.
-3. Go to the repository’s **Releases** page.
-4. Draft a new release, for example `v0.1.0-alpha`.
-5. Mark it as a pre-release.
-6. Attach `build/release/Pegasus.dmg` as a release asset.
-7. Publish the release.
-
-After that, the download link in this README will point users to the latest release.
-
----
-
 ## Important limitations
 
 Pegasus is early experimental software.
@@ -330,24 +296,6 @@ Pegasus is not affiliated with OpenAI, Anthropic, Google, xAI, DeepSeek, Moonsho
 ├── project.yml
 └── README.md
 ```
-
----
-
-## Roadmap
-
-High-leverage next steps:
-
-- publish the first downloadable `.dmg` as a GitHub pre-release
-- improve provider failure classification
-- add provider health checks inside the app
-- add screenshot evidence when a run fails
-- improve response freshness detection
-- add per-provider retry
-- export sessions to Markdown and JSON
-- add model-output diffing
-- add synthesis mode across selected answers
-- isolate Chrome profiles more safely
-- version provider rule files
 
 ---
 
