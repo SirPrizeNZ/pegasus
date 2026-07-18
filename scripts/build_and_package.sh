@@ -6,11 +6,14 @@ BUILD_DIR="$ROOT_DIR/build/release"
 APP_NAME="Pegasus"
 EXECUTABLE_NAME="Pegasus"
 BUNDLE_ID="com.local.Pegasus"
+RELEASE_VERSION="1.1"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 DMG_ROOT="$BUILD_DIR/dmg-root"
-DMG_PATH="$BUILD_DIR/Pegasus.dmg"
+DMG_PATH="$BUILD_DIR/Pegasus-v$RELEASE_VERSION.dmg"
 
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
+if [ -z "${PYTHON_BIN:-}" ]; then
+  PYTHON_BIN="$(command -v python3.12 || command -v python3 || true)"
+fi
 
 echo "=== Cleaning previous builds ==="
 rm -rf "$BUILD_DIR"
@@ -28,23 +31,23 @@ done < <(find "$ROOT_DIR/App/Pegasus" -name "*.swift")
 swiftc -o "$APP_DIR/Contents/MacOS/$EXECUTABLE_NAME" "${SWIFT_FILES[@]}"
 
 echo "=== Generating Info.plist ==="
-cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
+cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>PegasusV3</string>
+    <string>$EXECUTABLE_NAME</string>
     <key>CFBundleIdentifier</key>
-            <string>com.local.PegasusV3</string>
+    <string>$BUNDLE_ID</string>
     <key>CFBundleName</key>
-    <string>Pegasus</string>
+    <string>$APP_NAME</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>$RELEASE_VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
@@ -74,18 +77,32 @@ if [ ! -d "$ROOT_DIR/dist/council-automation-worker" ]; then
   exit 1
 fi
 
+FROZEN_WORKER="$ROOT_DIR/dist/council-automation-worker/council-automation-worker"
+PACKAGED_RULES="$ROOT_DIR/dist/provider-rules"
+rm -rf "$PACKAGED_RULES"
+mkdir -p "$PACKAGED_RULES"
+cp "$ROOT_DIR"/automation/providers/*.rule.json "$PACKAGED_RULES/"
+"$PYTHON_BIN" "$ROOT_DIR/automation/build_manifest.py" \
+  --source "$ROOT_DIR/automation/nodriver_worker.py" \
+  --worker "$FROZEN_WORKER" \
+  --rules "$PACKAGED_RULES" \
+  --output "$PACKAGED_RULES/build-manifest.json"
+if ! "$FROZEN_WORKER" --health >/dev/null; then
+  echo "Error: frozen automation worker failed its health check"
+  exit 1
+fi
+
 echo "=== Bundling Frozen Automation Worker ==="
 cp -R "$ROOT_DIR/dist/council-automation-worker" "$APP_DIR/Contents/Resources/Automation/council-automation-worker"
 
 echo "=== Bundling Provider Rules ==="
 mkdir -p "$APP_DIR/Contents/Resources/Automation/provider-rules"
-cp "$ROOT_DIR"/automation/providers/*.rule.json "$APP_DIR/Contents/Resources/Automation/provider-rules/"
+cp "$PACKAGED_RULES"/* "$APP_DIR/Contents/Resources/Automation/provider-rules/"
 
 echo "=== Bundling Logo Resources ==="
 cp "$ROOT_DIR/logo/01_master/pegasus_mark_white_transparent.png" "$APP_DIR/Contents/Resources/logo_mark.png"
 cp "$ROOT_DIR/logo/04_mac_app/pegasus_mac_lockup_white_2048w.png" "$APP_DIR/Contents/Resources/logo_lockup_horizontal.png"
 cp "$ROOT_DIR/logo/04_mac_app/pegasus_mac_lockup_stacked_white_2048w.png" "$APP_DIR/Contents/Resources/logo_lockup_stacked.png"
-cp "$ROOT_DIR/logo/bg.png" "$APP_DIR/Contents/Resources/bg.png"
 
 echo "=== Generating App Icon ==="
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
@@ -109,7 +126,7 @@ README
 
 echo "=== Packaging DMG ==="
 hdiutil create \
-  -volname "Pegasus" \
+  -volname "Pegasus v$RELEASE_VERSION" \
   -srcfolder "$DMG_ROOT" \
   -ov \
   -format UDZO \
@@ -121,3 +138,11 @@ echo "=== Installing to Applications ==="
 rm -rf "/Applications/Pegasus.app"
 cp -R "$APP_DIR" "/Applications/"
 echo "=== Installed successfully to /Applications/Pegasus.app ==="
+
+echo "=== Generating Release Manifest ==="
+"$PYTHON_BIN" "$ROOT_DIR/automation/build_manifest.py" \
+  --dmg "$DMG_PATH" \
+  --packaged-app "$APP_DIR" \
+  --installed-app "/Applications/Pegasus.app" \
+  --release-output "$BUILD_DIR/release-manifest.json"
+echo "=== Release manifest created at: $BUILD_DIR/release-manifest.json ==="

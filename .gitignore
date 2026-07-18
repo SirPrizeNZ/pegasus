@@ -4,3 +4,5 @@ build/
 dist/
 *.xcactivitylog
 *.dSYM/
+__pycache__/
+*.pyc

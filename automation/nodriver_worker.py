@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
+import fcntl
 import hashlib
+import importlib.metadata
 import json
 import os
-import random
+import re
+import signal
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable, TextIO
 
 try:
     import nodriver as uc
@@ -32,9 +37,24 @@ except ModuleNotFoundError:
 
 LOG_DIR = Path(tempfile.gettempdir()) / "Pegasus" / "Logs"
 LOG_FILE = LOG_DIR / "automation.log"
+MAX_LOG_BYTES = 2 * 1024 * 1024
+WORKER_LIFETIME_LOCK = (
+    Path(tempfile.gettempdir()) / "pegasus_persistent_worker.lock"
+)
 
 def log(msg: str):
-    pass
+    """Write diagnostics to a bounded temp log without corrupting JSON stdout."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size >= MAX_LOG_BYTES:
+            rotated = LOG_FILE.with_suffix(".log.1")
+            rotated.unlink(missing_ok=True)
+            LOG_FILE.replace(rotated)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(f"{timestamp} pid={os.getpid()} {msg}\n")
+    except Exception:
+        pass
 
 class FileLock:
     def __init__(self, name: str = "nodriver_tab_lock", timeout: float = 60.0):
@@ -43,30 +63,43 @@ class FileLock:
         self.fd = None
 
     async def __aenter__(self) -> "FileLock":
-        start_time = time.time()
-        while time.time() - start_time < self.timeout:
+        self.fd = os.open(self.lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        start_time = time.monotonic()
+        while time.monotonic() - start_time < self.timeout:
             try:
-                # Atomically create the lock file
-                self.fd = os.open(self.lock_file, os.O_CREAT | os.O_WRONLY | os.O_EXCL)
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.ftruncate(self.fd, 0)
+                os.write(self.fd, f"{os.getpid()}\n".encode())
                 return self
-            except FileExistsError:
-                try:
-                    mtime = os.path.getmtime(self.lock_file)
-                    if time.time() - mtime > 120.0:
-                        # Lock file is older than 120 seconds, assume it's stale and delete it
-                        os.unlink(self.lock_file)
-                except Exception:
-                    pass
+            except BlockingIOError:
                 await asyncio.sleep(0.1)
+        os.close(self.fd)
+        self.fd = None
         raise TimeoutError(f"Failed to acquire cross-process lock {self.lock_file} within {self.timeout}s")
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
             os.close(self.fd)
+            self.fd = None
+
+
+def acquire_worker_lifetime_lock(wait_timeout: float = 10.0) -> int:
+    """Allow one worker to control the profile, tolerating brief handovers."""
+    fd = os.open(WORKER_LIFETIME_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + wait_timeout
+    while True:
         try:
-            os.unlink(self.lock_file)
-        except Exception:
-            pass
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise RuntimeError("pegasus_persistent_worker_already_running")
+            time.sleep(0.1)
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
 
 
 def get_provider_dir() -> Path:
@@ -98,6 +131,7 @@ PROVIDER_URLS = {
     "zai": "https://chat.z.ai/",
     "kimi": "https://www.kimi.com/",
     "deepseek": "https://chat.deepseek.com/",
+    "qwen": "https://chat.qwen.ai/",
 }
 
 # Hard timeout per provider (seconds) to prevent hangs
@@ -106,16 +140,138 @@ PROVIDER_TIMEOUTS = {
     "grok": 90.0,
     "gemini": 120.0,
     "claude": 120.0,
-    "zai": 90.0,
+    "zai": 180.0,
     "kimi": 90.0,
     "deepseek": 90.0,
+    "qwen": 120.0,
 }
 
-POST_INJECTION_DELAY_OVERRIDES = {
-    "claude": (4.0, 5.5),
-    "kimi": (4.0, 5.5),
-    "deepseek": (4.0, 5.5),
+PROVIDER_CONCURRENCY = 4
+PREFLIGHT_TIMEOUT = 60.0
+KEYBOARD_TYPING_MAX_LENGTH = 0
+CLIPBOARD_LOCK = asyncio.Lock()
+VISIBLE_DIAGNOSTIC = "VISIBLE_DIAGNOSTIC"
+HIDDEN_HEADED = "HIDDEN_HEADED"
+CDP_HIDDEN_EXPERIMENTAL = "CDP_HIDDEN_EXPERIMENTAL"
+HEADLESS_EXPERIMENTAL = "HEADLESS_EXPERIMENTAL"
+LEGACY_HEADLESS_NORMAL = "HEADLESS_NORMAL"
+SUPPORTED_BROWSER_MODES = {
+    VISIBLE_DIAGNOSTIC,
+    HIDDEN_HEADED,
+    CDP_HIDDEN_EXPERIMENTAL,
+    HEADLESS_EXPERIMENTAL,
 }
+CHROME_EXECUTABLE = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+LEGACY_SIGNED_IN_PROFILE = (
+    Path.home() / "Library/Application Support/CouncilClipboard/ChromeProfile"
+)
+PEGASUS_PROFILE = (
+    Path(os.environ.get("PEGASUS_CHROME_PROFILE", "")).expanduser()
+    if os.environ.get("PEGASUS_CHROME_PROFILE")
+    else (
+        LEGACY_SIGNED_IN_PROFILE
+        if LEGACY_SIGNED_IN_PROFILE.exists()
+        else Path.home() / "Library/Application Support/Pegasus/ChromeProfile"
+    )
+)
+HIDDEN_HEADED_STRATEGY = os.environ.get(
+    "PEGASUS_HIDDEN_HEADED_STRATEGY",
+    "offscreen",
+).lower()
+if HIDDEN_HEADED_STRATEGY not in {"offscreen", "hide"}:
+    HIDDEN_HEADED_STRATEGY = "offscreen"
+_browser_instance: Any | None = None
+_browser_mode: str | None = None
+_browser_connect_lock = asyncio.Lock()
+_blank_tab_claim_lock = asyncio.Lock()
+_visibility_guard_task: asyncio.Task | None = None
+_hidden_focus_restore_pid: int | None = None
+
+# A native final-response action is the strongest cross-provider completion
+# signal available in the browser UI.  If a provider changes its DOM and that
+# signal disappears, fall back to a deliberately longer quiet period rather
+# than copying after a short pause between reasoning phases.
+FINAL_SIGNAL_STABLE_SECONDS = 2.4
+QUIET_FALLBACK_STABLE_SECONDS = 15.0
+
+
+class ProviderPageError(RuntimeError):
+    """A provider rendered a positive terminal error instead of an answer."""
+
+
+def provider_page_error_reason(provider: str, page_text: str) -> str | None:
+    normalized = " ".join(page_text.lower().split())
+    if provider == "grok":
+        if "before limit is gone" in normalized or "upgrade to supergrok" in normalized:
+            return "provider_rate_limited"
+    if provider == "kimi":
+        if "task paused due to system peak" in normalized:
+            return "provider_system_peak"
+        if "kimi ran into an issue and had to pause this task" in normalized:
+            return "provider_task_paused"
+    if provider == "claude":
+        if "hit your limit for claude messages" in normalized:
+            return "provider_rate_limited"
+        if "hit your 5-hour message limit" in normalized:
+            return "provider_rate_limited"
+    return None
+
+
+async def get_provider_page_error_reason(tab: "uc.Tab", provider: str) -> str | None:
+    if provider in {"grok", "claude"}:
+        text = await tab.evaluate(
+            "document.body?.innerText || ''"
+        )
+    elif provider == "kimi":
+        text = await extract_response_text(tab, provider)
+    else:
+        return None
+    return provider_page_error_reason(provider, text or "")
+
+
+class ResponseCompletionTracker:
+    """Track response quiescence without mistaking a reasoning pause for done."""
+
+    def __init__(
+        self,
+        final_signal_seconds: float = FINAL_SIGNAL_STABLE_SECONDS,
+        quiet_fallback_seconds: float = QUIET_FALLBACK_STABLE_SECONDS,
+    ) -> None:
+        self.final_signal_seconds = final_signal_seconds
+        self.quiet_fallback_seconds = quiet_fallback_seconds
+        self.last_text = ""
+        self.stable_since: float | None = None
+        self.final_signal_since: float | None = None
+
+    def observe(
+        self,
+        text: str,
+        active: bool,
+        final_signal: bool,
+        now: float,
+        allow_quiet_fallback: bool = True,
+    ) -> bool:
+        text = text.strip()
+        if not text or text != self.last_text or active:
+            self.last_text = text
+            self.stable_since = None
+            self.final_signal_since = None
+            return False
+
+        if self.stable_since is None:
+            self.stable_since = now
+
+        if final_signal:
+            if self.final_signal_since is None:
+                self.final_signal_since = now
+        else:
+            self.final_signal_since = None
+
+        stable_for = now - self.stable_since
+        final_for = 0.0 if self.final_signal_since is None else now - self.final_signal_since
+        if final_signal and final_for >= self.final_signal_seconds:
+            return True
+        return allow_quiet_fallback and stable_for >= self.quiet_fallback_seconds
 
 
 # Normalizes selector retrieval from rule sections
@@ -140,162 +296,713 @@ def is_port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
-_browser_clean_start_done = False
+def normalize_browser_mode(mode: str | None) -> str:
+    selected = mode or VISIBLE_DIAGNOSTIC
+    if selected == LEGACY_HEADLESS_NORMAL:
+        selected = HEADLESS_EXPERIMENTAL
+    if selected not in SUPPORTED_BROWSER_MODES:
+        raise ValueError(f"unsupported_browser_mode:{selected}")
+    return selected
 
 
-def close_browser_windows() -> None:
+def dedicated_chrome_processes() -> list[tuple[int, str]]:
     try:
-        subprocess.run(
-            ["osascript", "-e", 'tell application "Google Chrome" to quit'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        output = subprocess.run(
+            ["ps", "-axo", "pid=,command="],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    except Exception:
+        return []
+
+    profile_arg = f"--user-data-dir={PEGASUS_PROFILE}"
+    executable_marker = "Google Chrome.app/Contents/MacOS/Google Chrome"
+    matches: list[tuple[int, str]] = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if executable_marker not in stripped or profile_arg not in stripped:
+            continue
+        pid_text, _, command = stripped.partition(" ")
+        try:
+            matches.append((int(pid_text), command))
+        except ValueError:
+            continue
+    return matches
+
+
+def process_browser_environment(command: str) -> str:
+    return HEADLESS_EXPERIMENTAL if "--headless" in command else "HEADED"
+
+
+def process_launch_mode(command: str) -> str | None:
+    if "--pegasus-cdp-hidden-experimental" in command:
+        return CDP_HIDDEN_EXPERIMENTAL
+    return None
+
+
+def browser_modes_can_share_process(
+    current_mode: str | None,
+    requested_mode: str,
+) -> bool:
+    if current_mode is None:
+        return False
+    isolated_modes = {
+        CDP_HIDDEN_EXPERIMENTAL,
+    }
+    if isolated_modes.intersection({current_mode, requested_mode}):
+        return current_mode == requested_mode
+    current_environment = (
+        HEADLESS_EXPERIMENTAL
+        if current_mode == HEADLESS_EXPERIMENTAL
+        else "HEADED"
+    )
+    requested_environment = (
+        HEADLESS_EXPERIMENTAL
+        if requested_mode == HEADLESS_EXPERIMENTAL
+        else "HEADED"
+    )
+    return current_environment == requested_environment
+
+
+def running_application_for_pid(pid: int) -> int | None:
+    ctypes.CDLL(
+        "/System/Library/Frameworks/AppKit.framework/AppKit"
+    )
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    application_class = objc.objc_getClass(b"NSRunningApplication")
+    selector = objc.sel_registerName(
+        b"runningApplicationWithProcessIdentifier:"
+    )
+    send = ctypes.CFUNCTYPE(
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    )(("objc_msgSend", objc))
+    application = send(application_class, selector, pid)
+    return int(application) if application else None
+
+
+def running_application_bool(
+    application: int,
+    selector_name: bytes,
+    argument: int | None = None,
+) -> bool:
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    selector = objc.sel_registerName(selector_name)
+    if argument is None:
+        send = ctypes.CFUNCTYPE(
+            ctypes.c_bool,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        )(("objc_msgSend", objc))
+        return bool(send(application, selector))
+    send = ctypes.CFUNCTYPE(
+        ctypes.c_bool,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    )(("objc_msgSend", objc))
+    return bool(send(application, selector, argument))
+
+
+def application_hidden(pid: int) -> bool | None:
+    try:
+        application = running_application_for_pid(pid)
+        if application is None:
+            return None
+        return running_application_bool(application, b"isHidden")
     except Exception:
         pass
+    return None
 
-    # Give the browser a moment to exit cleanly before falling back to SIGKILL.
-    for _ in range(10):
-        if not is_port_open("127.0.0.1", 9222):
+
+def frontmost_application_pid() -> int | None:
+    try:
+        completed = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                (
+                    'tell application "System Events" to get unix id of '
+                    "first application process whose frontmost is true"
+                ),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        return int(completed.stdout.strip())
+    except Exception:
+        return None
+
+
+def remember_external_focus() -> None:
+    global _hidden_focus_restore_pid
+    current_pid = frontmost_application_pid()
+    dedicated_pids = {
+        pid
+        for pid, _ in dedicated_chrome_processes()
+    }
+    if current_pid is not None and current_pid not in dedicated_pids:
+        _hidden_focus_restore_pid = current_pid
+
+
+def restore_application_focus(pid: int | None) -> None:
+    if pid is None:
+        return
+    script = f"""
+        tell application "System Events"
+            tell first application process whose unix id is {pid}
+                set frontmost to true
+            end tell
+        end tell
+    """
+    subprocess.run(
+        ["osascript", "-e", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3.0,
+    )
+
+
+def reveal_dedicated_chrome_windows(pid: int, activate: bool) -> None:
+    script = f"""
+        tell application "System Events"
+            tell first application process whose unix id is {pid}
+                set visible to true
+                repeat with chromeWindow in windows
+                    set position of chromeWindow to {{80, 80}}
+                    set size of chromeWindow to {{1280, 800}}
+                end repeat
+                if {str(activate).lower()} then set frontmost to true
+            end tell
+        end tell
+    """
+    try:
+        completed = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except subprocess.TimeoutExpired:
+        log(
+            "Dedicated Chrome was revealed, but optional window positioning "
+            "timed out. Continuing without repositioning."
+        )
+        return
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        log(
+            "Dedicated Chrome was revealed, but optional window positioning "
+            f"failed. Continuing without repositioning: {detail}"
+        )
+
+
+def move_dedicated_chrome_windows_offscreen(pid: int) -> None:
+    script = f"""
+        tell application "System Events"
+            tell first application process whose unix id is {pid}
+                repeat with chromeWindow in windows
+                    set position of chromeWindow to {{-10000, 0}}
+                    set size of chromeWindow to {{1280, 800}}
+                end repeat
+            end tell
+        end tell
+    """
+    completed = subprocess.run(
+        ["osascript", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise RuntimeError(f"dedicated_browser_offscreen_failed:{detail}")
+
+
+def set_dedicated_chrome_hidden(hidden: bool, activate: bool = False) -> None:
+    processes = dedicated_chrome_processes()
+    if not processes:
+        raise RuntimeError("dedicated_browser_process_not_found")
+
+    for pid, _ in processes:
+        application = running_application_for_pid(pid)
+        if application is None:
+            raise RuntimeError("dedicated_browser_application_not_found")
+        running_application_bool(
+            application,
+            b"hide" if hidden else b"unhide",
+        )
+
+    expected = hidden
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        current_processes = dedicated_chrome_processes()
+        states = [application_hidden(pid) for pid, _ in current_processes]
+        known = [state for state in states if state is not None]
+        if known and all(state == expected for state in known):
+            if not hidden:
+                for pid, _ in current_processes:
+                    reveal_dedicated_chrome_windows(pid, activate)
+            else:
+                restore_application_focus(_hidden_focus_restore_pid)
             return
-        time.sleep(0.2)
+        time.sleep(0.1)
+    raise RuntimeError(
+        "dedicated_browser_hide_timeout" if hidden
+        else "dedicated_browser_reveal_timeout"
+    )
 
-    kill_browser_on_port(9222)
+
+def unhide_dedicated_chrome_contained() -> None:
+    processes = dedicated_chrome_processes()
+    if not processes:
+        raise RuntimeError("dedicated_browser_process_not_found")
+
+    for pid, _ in processes:
+        application = running_application_for_pid(pid)
+        if application is None:
+            raise RuntimeError("dedicated_browser_application_not_found")
+        running_application_bool(application, b"unhide")
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        current_processes = dedicated_chrome_processes()
+        states = [application_hidden(pid) for pid, _ in current_processes]
+        known = [state for state in states if state is not None]
+        if known and all(state is False for state in known):
+            apply_hidden_headed_containment()
+            restore_application_focus(_hidden_focus_restore_pid)
+            return
+        time.sleep(0.1)
+    raise RuntimeError("dedicated_browser_unhide_timeout")
 
 
-def launch_chrome_if_needed(port: int = 9222) -> bool:
-    host = "127.0.0.1"
-    global _browser_clean_start_done
-    if not _browser_clean_start_done:
-        log("Closing any existing Chrome windows before launch...")
-        close_browser_windows()
-        _browser_clean_start_done = True
+def apply_hidden_headed_containment() -> None:
+    if HIDDEN_HEADED_STRATEGY == "offscreen":
+        processes = dedicated_chrome_processes()
+        for pid, _ in processes:
+            move_dedicated_chrome_windows_offscreen(pid)
+        if frontmost_application_pid() in {pid for pid, _ in processes}:
+            restore_application_focus(_hidden_focus_restore_pid)
+        return
+    set_dedicated_chrome_hidden(True)
 
-    if is_port_open(host, port):
-        return True
 
-    user_data_dir = Path(tempfile.gettempdir()) / "Pegasus" / "Browser"
-    user_data_dir.mkdir(parents=True, exist_ok=True)
+async def hidden_visibility_guard() -> None:
+    while _browser_mode == HIDDEN_HEADED:
+        try:
+            processes = dedicated_chrome_processes()
+            if HIDDEN_HEADED_STRATEGY == "offscreen" and processes:
+                await asyncio.to_thread(apply_hidden_headed_containment)
+            elif processes and any(
+                application_hidden(pid) is not True
+                for pid, _ in processes
+            ):
+                await asyncio.to_thread(apply_hidden_headed_containment)
+        except Exception as exc:
+            log(f"Hidden-headed visibility guard could not re-hide Chrome: {exc}")
+        await asyncio.sleep(2.0)
 
+
+def configure_visibility_guard(browser_mode: str) -> None:
+    global _visibility_guard_task
+    if _visibility_guard_task is not None:
+        _visibility_guard_task.cancel()
+        _visibility_guard_task = None
+    if (
+        browser_mode == HIDDEN_HEADED
+        and HIDDEN_HEADED_STRATEGY == "hide"
+    ):
+        remember_external_focus()
+        _visibility_guard_task = asyncio.create_task(hidden_visibility_guard())
+
+
+def process_browser_mode(command: str, pid: int | None = None) -> str:
+    if "--headless" in command:
+        return HEADLESS_EXPERIMENTAL
+    if pid is not None and application_hidden(pid):
+        return HIDDEN_HEADED
+    return VISIBLE_DIAGNOSTIC
+
+
+def reveal_dedicated_chrome() -> None:
+    set_dedicated_chrome_hidden(False, activate=True)
+
+
+def stop_dedicated_chrome(timeout: float = 10.0) -> None:
+    processes = dedicated_chrome_processes()
+    for pid, _ in processes:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + timeout
+    while dedicated_chrome_processes() and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+    remaining = dedicated_chrome_processes()
+    for pid, _ in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    if remaining:
+        deadline = time.monotonic() + 2.0
+        while dedicated_chrome_processes() and time.monotonic() < deadline:
+            time.sleep(0.1)
+    if dedicated_chrome_processes():
+        raise RuntimeError("dedicated_browser_shutdown_timeout")
+
+
+def chrome_launch_command(port: int, browser_mode: str) -> list[str]:
+    browser_mode = normalize_browser_mode(browser_mode)
     cmd = [
-        "open", "-g", "-na", "Google Chrome", "--args",
+        str(CHROME_EXECUTABLE),
         f"--remote-debugging-port={port}",
-        f"--user-data-dir={user_data_dir}",
+        f"--user-data-dir={PEGASUS_PROFILE}",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
-        "--window-position=-2400,-2400",
+        "--no-first-run",
+        "--no-default-browser-check",
         "--window-size=1280,800",
     ]
+    if browser_mode == HEADLESS_EXPERIMENTAL:
+        cmd.extend([
+            "--headless=new",
+            "--hide-scrollbars",
+            "--mute-audio",
+        ])
+    elif browser_mode in {HIDDEN_HEADED, CDP_HIDDEN_EXPERIMENTAL}:
+        cmd.extend([
+            "--no-startup-window",
+        ])
+        if browser_mode == CDP_HIDDEN_EXPERIMENTAL:
+            cmd.append("--pegasus-cdp-hidden-experimental")
+    else:
+        cmd.append("--window-position=80,80")
+    return cmd
+
+
+def chrome_process_launch_command(
+    port: int,
+    browser_mode: str,
+) -> list[str]:
+    chrome_command = chrome_launch_command(port, browser_mode)
+    if browser_mode in {
+        HIDDEN_HEADED,
+        CDP_HIDDEN_EXPERIMENTAL,
+    }:
+        return [
+            "open",
+            "-g",
+            "-n",
+            "-b",
+            "com.google.Chrome",
+            "--args",
+            *chrome_command[1:],
+        ]
+    return chrome_command
+
+
+def launch_chrome_if_needed(
+    port: int = 9222,
+    browser_mode: str = VISIBLE_DIAGNOSTIC,
+) -> bool:
+    browser_mode = normalize_browser_mode(browser_mode)
+    host = "127.0.0.1"
+    processes = dedicated_chrome_processes()
+    existing_launch_modes = {
+        process_launch_mode(command)
+        for _, command in processes
+    }
+    requested_launch_mode = (
+        browser_mode
+        if browser_mode in {
+            CDP_HIDDEN_EXPERIMENTAL,
+        }
+        else None
+    )
+    if processes and existing_launch_modes != {requested_launch_mode} and (
+        requested_launch_mode is not None
+        or any(mode is not None for mode in existing_launch_modes)
+    ):
+        stop_dedicated_chrome()
+        processes = []
+    requested_environment = (
+        HEADLESS_EXPERIMENTAL
+        if browser_mode == HEADLESS_EXPERIMENTAL
+        else "HEADED"
+    )
+    existing_environments = {
+        process_browser_environment(command)
+        for _, command in processes
+    }
+
+    if (
+        processes
+        and existing_environments == {requested_environment}
+        and is_port_open(host, port)
+    ):
+        if requested_environment == "HEADED":
+            if browser_mode == HIDDEN_HEADED:
+                if HIDDEN_HEADED_STRATEGY == "hide":
+                    apply_hidden_headed_containment()
+            elif browser_mode != CDP_HIDDEN_EXPERIMENTAL:
+                reveal_dedicated_chrome()
+        return True
+
+    if is_port_open(host, port) and not processes:
+        raise RuntimeError(f"browser_debug_port_{port}_owned_by_another_process")
+
+    if processes:
+        log(
+            "Switching dedicated Pegasus Chrome from "
+            f"{','.join(sorted(existing_environments))} to {browser_mode}."
+        )
+        stop_dedicated_chrome()
+
+    PEGASUS_PROFILE.mkdir(parents=True, exist_ok=True)
+    cmd = chrome_process_launch_command(port, browser_mode)
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # Wait up to 10 seconds for the port to open
-    for _ in range(20):
+    # Wait up to 15 seconds for the requested mode to own the debug port.
+    hidden_requested = browser_mode in {
+        HIDDEN_HEADED,
+    }
+    initial_hide_applied = False
+    for _ in range(150):
+        launched = dedicated_chrome_processes()
+        if (
+            hidden_requested
+            and HIDDEN_HEADED_STRATEGY == "hide"
+            and launched
+            and not initial_hide_applied
+        ):
+            try:
+                apply_hidden_headed_containment()
+                initial_hide_applied = True
+            except Exception:
+                pass
         if is_port_open(host, port):
-            return True
-        time.sleep(0.5)
+            if launched and all(
+                process_browser_environment(command) == requested_environment
+                for _, command in launched
+            ):
+                if requested_environment == "HEADED":
+                    if browser_mode == HIDDEN_HEADED:
+                        if HIDDEN_HEADED_STRATEGY == "hide":
+                            apply_hidden_headed_containment()
+                    elif browser_mode != CDP_HIDDEN_EXPERIMENTAL:
+                        reveal_dedicated_chrome()
+                return True
+        time.sleep(0.1)
     return False
 
 
-def kill_browser_on_port(port: int = 9222):
-    try:
-        my_pid = os.getpid()
-        # Get PIDs listening on port
-        pid_bytes = subprocess.check_output(["lsof", "-t", "-i", f":{port}"])
-        pids = pid_bytes.decode().strip().split()
-        for pid in pids:
-            if pid:
-                try:
-                    p_val = int(pid)
-                    if p_val == my_pid:
-                        continue
-                except ValueError:
-                    continue
-                # Send SIGTERM first so the browser shuts down cleanly and saves session cookies
-                subprocess.run(["kill", "-15", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+async def get_browser(
+    port: int = 9222,
+    browser_mode: str = VISIBLE_DIAGNOSTIC,
+) -> "uc.Browser":
+    """Return one cached Nodriver connection to the dedicated Pegasus Chrome."""
+    global _browser_instance, _browser_mode, _hidden_focus_restore_pid
+    browser_mode = normalize_browser_mode(browser_mode)
+    if browser_mode == HIDDEN_HEADED:
+        remember_external_focus()
+    requested_environment = (
+        HEADLESS_EXPERIMENTAL
+        if browser_mode == HEADLESS_EXPERIMENTAL
+        else "HEADED"
+    )
+    if (
+        _browser_instance is not None
+        and browser_modes_can_share_process(_browser_mode, browser_mode)
+        and is_port_open("127.0.0.1", port)
+    ):
+        launch_chrome_if_needed(port, browser_mode)
+        _browser_mode = browser_mode
+        if (
+            browser_mode == HIDDEN_HEADED
+            and HIDDEN_HEADED_STRATEGY == "offscreen"
+        ):
+            await contain_browser_windows_offscreen(_browser_instance)
+        configure_visibility_guard(browser_mode)
+        return _browser_instance
 
-        # Wait up to 2 seconds for clean shutdown
-        for _ in range(10):
-            if not is_port_open("127.0.0.1", port):
-                return
-            time.sleep(0.2)
+    async with _browser_connect_lock:
+        if (
+            _browser_instance is not None
+            and browser_modes_can_share_process(_browser_mode, browser_mode)
+            and is_port_open("127.0.0.1", port)
+        ):
+            launch_chrome_if_needed(port, browser_mode)
+            _browser_mode = browser_mode
+            if (
+                browser_mode == HIDDEN_HEADED
+                and HIDDEN_HEADED_STRATEGY == "offscreen"
+            ):
+                await contain_browser_windows_offscreen(_browser_instance)
+            configure_visibility_guard(browser_mode)
+            return _browser_instance
 
-        # Fallback to force SIGKILL if still open
-        for pid in pids:
-            if pid:
-                try:
-                    p_val = int(pid)
-                    if p_val == my_pid:
-                        continue
-                except ValueError:
-                    continue
-                subprocess.run(["kill", "-9", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.5)
-    except Exception:
-        pass
+        if _browser_instance is not None and not browser_modes_can_share_process(
+            _browser_mode,
+            browser_mode,
+        ):
+            stop_dedicated_chrome()
+        _browser_instance = None
+        _browser_mode = None
+        async with FileLock("pegasus_browser_mode", timeout=20.0):
+            if not launch_chrome_if_needed(port, browser_mode):
+                raise RuntimeError(
+                    f"failed_to_launch_dedicated_browser:{browser_mode}"
+                )
 
-
-async def get_browser(port: int = 9222) -> "uc.Browser":
-    """Connect to (or launch) the shared Chrome instance.
-
-    FIX: the launch/zombie-check phase is now wrapped in its own short-lived
-    cross-process lock ("nodriver_chrome_launch"). Previously this whole
-    block ran unlocked, so when multiple providers were processed close
-    together, each one independently saw port 9222 as closed and fired off
-    its own `open -na "Google Chrome" --args --remote-debugging-port=9222
-    --user-data-dir=...` call against the SAME profile directory. Chrome's
-    per-profile SingletonLock means a second concurrent launch against a
-    profile that's already mid-startup silently no-ops instead of opening a
-    window -- which is why Chrome would "not come up by itself" for
-    whichever providers lost that race, and why it consistently affected
-    providers later in PROVIDER_URLS order (chatgpt/grok/gemini usually won
-    the race, claude/zai/kimi/deepseek usually lost it).
-
-    Now only one process at a time is allowed to decide whether Chrome
-    needs to be (re)launched or killed; everyone else just waits for that
-    decision to finish and then connects to whatever is already there.
-    """
-    async with FileLock("nodriver_chrome_launch", timeout=30.0):
-        # Check if the port is open but the browser is in a windowless zombie state (0 page tabs)
-        if is_port_open("127.0.0.1", port):
-            log(f"Port {port} is open. Checking if browser is in a zombie state...")
+        for attempt in range(5):
             try:
-                # Connect briefly to check if any tabs exist
-                test_browser = await uc.start(host="127.0.0.1", port=port)
-                tab_count = len(test_browser.tabs)
-                log(f"Current open tab count on port {port}: {tab_count}")
-                test_browser.stop()
-                if tab_count == 0:
-                    log(f"Zombie state detected (0 tabs open). Terminating stale browser on port {port}.")
-                    kill_browser_on_port(port)
-            except Exception as e:
-                log(f"Failed to check browser state: {str(e)}. Terminating stale browser to be safe.")
-                kill_browser_on_port(port)
+                _browser_instance = await uc.start(host="127.0.0.1", port=port)
+                _browser_mode = browser_mode
+                if browser_mode == HIDDEN_HEADED:
+                    await ensure_hidden_headed_initial_window(_browser_instance)
+                    if HIDDEN_HEADED_STRATEGY == "hide":
+                        apply_hidden_headed_containment()
+                    else:
+                        await contain_browser_windows_offscreen(
+                            _browser_instance
+                        )
+                elif browser_mode == CDP_HIDDEN_EXPERIMENTAL:
+                    await ensure_cdp_hidden_anchor(_browser_instance)
+                configure_visibility_guard(browser_mode)
+                log(
+                    "Connected persistent worker to Pegasus Chrome "
+                    f"on port {port} in {browser_mode}."
+                )
+                return _browser_instance
+            except Exception:
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(0.5)
 
-        log(f"Ensuring Chrome/Brave is running on port {port}...")
-        if not launch_chrome_if_needed(port):
-            log("Error: launch_chrome_if_needed returned False")
-            raise RuntimeError("Failed to launch Chrome with remote debugging port 9222")
 
-    # Stagger connection starts to prevent remote-debugging handshake collisions.
-    # This can stay outside the lock -- by this point Chrome is confirmed up,
-    # so concurrent processes are just racing to open a CDP connection, not
-    # racing to launch/kill the browser.
-    delay = random.uniform(0.1, 1.2)
-    log(f"Staggering nodriver handshake by {delay:.2f}s...")
-    await asyncio.sleep(delay)
-
-    for attempt in range(5):
-        log(f"Connecting nodriver to port {port} (Attempt {attempt+1}/5)...")
+async def contain_browser_windows_offscreen(browser: "uc.Browser") -> None:
+    """Move every normal window in the dedicated CDP browser off-screen."""
+    window_ids: set[int] = set()
+    for tab in browser.tabs:
         try:
-            browser = await uc.start(host="127.0.0.1", port=port)
-            log(f"Successfully connected to browser on port {port}.")
-            return browser
-        except Exception as e:
-            log(f"Connection attempt {attempt+1} failed: {str(e)}")
-            if attempt == 4:
-                raise e
-            await asyncio.sleep(1.0 + random.uniform(0.5, 1.5))
+            window_id, _ = await browser.send(
+                cdp.browser.get_window_for_target(tab.target.target_id)
+            )
+            numeric_window_id = int(window_id)
+            if numeric_window_id in window_ids:
+                continue
+            window_ids.add(numeric_window_id)
+            await browser.send(
+                cdp.browser.set_window_bounds(
+                    window_id,
+                    cdp.browser.Bounds(
+                        left=-10000,
+                        top=0,
+                        width=1280,
+                        height=800,
+                    ),
+                )
+            )
+        except Exception as exc:
+            log(f"Could not contain one dedicated Chrome window: {exc}")
+
+
+async def ensure_hidden_headed_initial_window(
+    browser: "uc.Browser",
+) -> None:
+    if browser.tabs:
+        return
+
+    if HIDDEN_HEADED_STRATEGY == "hide":
+        set_dedicated_chrome_hidden(True)
+    target_id = await browser.send(
+        cdp.target.create_target(
+            "about:blank",
+            new_window=True,
+            left=-10000,
+            top=0,
+            width=1280,
+            height=800,
+            focus=False,
+        )
+    )
+    window_id, _ = await browser.send(
+        cdp.browser.get_window_for_target(target_id)
+    )
+    await browser.send(
+        cdp.browser.set_window_bounds(
+            window_id,
+            cdp.browser.Bounds(
+                left=-10000,
+                top=0,
+                width=1280,
+                height=800,
+            ),
+        )
+    )
+    await browser.update_targets()
+    restore_application_focus(_hidden_focus_restore_pid)
+
+
+async def ensure_cdp_hidden_anchor(browser: "uc.Browser") -> None:
+    if any(
+        str(target.target.type_) == "other"
+        and (target.url or "") == "about:blank"
+        for target in browser.targets
+    ):
+        return
+
+    remember_external_focus()
+    set_dedicated_chrome_hidden(True)
+    bootstrap_target_id = None
+    try:
+        bootstrap_target_id = await browser.send(
+            cdp.target.create_target(
+                "about:blank",
+                new_window=True,
+                left=-10000,
+                top=0,
+                width=1280,
+                height=800,
+                focus=False,
+            )
+        )
+        await browser.send(
+            cdp.target.create_target(
+                "about:blank",
+                hidden=True,
+                background=True,
+                focus=False,
+            )
+        )
+        await browser.send(cdp.target.close_target(bootstrap_target_id))
+        bootstrap_target_id = None
+        await browser.update_targets()
+    finally:
+        if bootstrap_target_id is not None:
+            try:
+                await browser.send(cdp.target.close_target(bootstrap_target_id))
+            except Exception:
+                pass
+        set_dedicated_chrome_hidden(False, activate=False)
+        restore_application_focus(_hidden_focus_restore_pid)
 
 
 def load_rule(provider: str) -> dict[str, Any] | None:
@@ -308,6 +1015,151 @@ def load_rule(provider: str) -> dict[str, Any] | None:
         return None
 
 
+async def open_background_tab(browser: "uc.Browser", url: str) -> "uc.Tab":
+    target_id = await browser.send(
+        cdp.target.create_target(
+            url,
+            background=True,
+            focus=False,
+        )
+    )
+    await browser.update_targets()
+    connection = next(
+        target
+        for target in browser.targets
+        if target.target.target_id == target_id
+    )
+    await connection.attach()
+    if _browser_mode == HIDDEN_HEADED:
+        apply_hidden_headed_containment()
+    return connection
+
+
+async def open_offscreen_window(browser: "uc.Browser", url: str) -> "uc.Tab":
+    """Create a normal headed window that remains outside every display."""
+    remember_external_focus()
+    target_id = await browser.send(
+        cdp.target.create_target(
+            url,
+            new_window=True,
+            left=-10000,
+            top=0,
+            width=1280,
+            height=800,
+            focus=False,
+        )
+    )
+    window_id, _ = await browser.send(
+        cdp.browser.get_window_for_target(target_id)
+    )
+    await browser.send(
+        cdp.browser.set_window_bounds(
+            window_id,
+            cdp.browser.Bounds(
+                left=-10000,
+                top=0,
+                width=1280,
+                height=800,
+            ),
+        )
+    )
+    await browser.update_targets()
+    connection = next(
+        target
+        for target in browser.targets
+        if target.target.target_id == target_id
+    )
+    await connection.attach()
+    return connection
+
+
+async def replace_offscreen_window(
+    browser: "uc.Browser",
+    url: str,
+) -> "uc.Tab":
+    """Replace one provider's stale window without touching other providers."""
+    domain = url.split("//")[-1].split("/")[0]
+    async with _blank_tab_claim_lock:
+        stale_target_ids = [
+            target.target.target_id
+            for target in browser.targets
+            if domain in (target.url or "")
+        ]
+        for target_id in stale_target_ids:
+            try:
+                await browser.send(cdp.target.close_target(target_id))
+            except Exception:
+                pass
+        if stale_target_ids:
+            await browser.update_targets()
+        return await open_offscreen_window(browser, url)
+
+
+async def open_cdp_hidden_target(browser: "uc.Browser", url: str) -> "uc.Tab":
+    target_id = await browser.send(
+        cdp.target.create_target(
+            url,
+            hidden=True,
+            background=True,
+            focus=False,
+        )
+    )
+    await browser.update_targets()
+    connection = next(
+        target
+        for target in browser.targets
+        if target.target.target_id == target_id
+    )
+    await connection.attach()
+    return connection
+
+
+async def replace_cdp_hidden_target(
+    browser: "uc.Browser",
+    url: str,
+) -> "uc.Tab":
+    domain = url.split("//")[-1].split("/")[0]
+    stale_target_ids = [
+        target.target.target_id
+        for target in browser.targets
+        if domain in (target.url or "")
+    ]
+    for target_id in stale_target_ids:
+        try:
+            await browser.send(cdp.target.close_target(target_id))
+        except Exception:
+            pass
+    if stale_target_ids:
+        await browser.update_targets()
+    return await open_cdp_hidden_target(browser, url)
+
+
+async def claim_initial_blank_tab(
+    browser: "uc.Browser",
+    url: str,
+) -> "uc.Tab | None":
+    async with _blank_tab_claim_lock:
+        blank_tab = next(
+            (
+                tab
+                for tab in browser.tabs
+                if (tab.url or "") in {
+                    "",
+                    "about:blank",
+                    "chrome://newtab/",
+                    "chrome://new-tab-page/",
+                }
+            ),
+            None,
+        )
+        if blank_tab is None:
+            return None
+        await blank_tab.get(url)
+        if _browser_mode == HIDDEN_HEADED:
+            apply_hidden_headed_containment()
+        return blank_tab
+
+
 async def find_or_open_tab(
     browser: "uc.Browser",
     url: str,
@@ -317,17 +1169,29 @@ async def find_or_open_tab(
     log(f"Finding or opening tab for URL: {url}")
     # Try finding an existing tab matching the URL domain
     domain = url.split("//")[-1].split("/")[0]
+    available_tabs = (
+        browser.targets
+        if _browser_mode == CDP_HIDDEN_EXPERIMENTAL
+        else browser.tabs
+    )
+    if (
+        _browser_mode == CDP_HIDDEN_EXPERIMENTAL
+        and clean_stale_thread
+        and preferred_url is None
+    ):
+        log(f"Opening a fresh hidden target for domain '{domain}': {url}")
+        return await replace_cdp_hidden_target(browser, url)
     if preferred_url:
-        for tab in browser.tabs:
+        for tab in available_tabs:
             if tab.url == preferred_url:
-                log(f"Found exact tab match for '{preferred_url}'. Activating tab...")
-                await tab.activate()
+                log(f"Found exact tab match for '{preferred_url}'.")
                 return tab
 
-    for tab in browser.tabs:
+    for tab in available_tabs:
         if domain in tab.url:
-            log(f"Found existing tab matching domain '{domain}': {tab.url}. Activating tab...")
-            await tab.activate()
+            log(f"Found existing tab matching domain '{domain}': {tab.url}.")
+            if _browser_mode == HIDDEN_HEADED:
+                return tab
             if clean_stale_thread:
                 # If the current tab URL has a subpath of a previous chat thread, force navigation to the clean URL
                 clean_url = url
@@ -341,13 +1205,15 @@ async def find_or_open_tab(
                     clean_url = "https://chat.deepseek.com/"
                 elif "kimi.com" in domain and "/chat/" in tab.url:
                     clean_url = "https://www.kimi.com/"
+                elif "qwen.ai" in domain and ("/c/" in tab.url or len(tab.url.split("qwen.ai")[-1].strip("/")) > 2):
+                    clean_url = "https://chat.qwen.ai/"
 
                 # Navigate to the clean new-chat URL if we are on an old thread
                 if clean_url != tab.url:
                     try:
                         log(f"Stale conversation thread detected ({tab.url}). Force navigating to clean landing URL: {clean_url}")
                         await tab.get(clean_url)
-                        await asyncio.sleep(2.0)
+                        await wait_for_page_ready(tab, timeout=15.0)
                     except Exception as e:
                         log(f"Failed to navigate tab to clean URL: {str(e)}")
             return tab
@@ -355,13 +1221,29 @@ async def find_or_open_tab(
     # Otherwise open new tab (always pass new_tab=True to avoid StopIteration)
     if "claude.ai" in url:
         url = "https://claude.ai/new"
+    if _browser_mode == CDP_HIDDEN_EXPERIMENTAL:
+        log(
+            f"No hidden target matching domain '{domain}' found. "
+            f"Opening hidden target: {url}"
+        )
+        return await open_cdp_hidden_target(browser, url)
+    if _browser_mode == HIDDEN_HEADED:
+        log(
+            f"No headed window matching domain '{domain}' found. "
+            f"Opening one off-screen window: {url}"
+        )
+        return await open_offscreen_window(browser, url)
+    initial_tab = await claim_initial_blank_tab(browser, url)
+    if initial_tab is not None:
+        log(f"Claimed initial headed tab for URL: {url}")
+        return initial_tab
     log(f"No existing tab matching domain '{domain}' found. Opening new tab: {url}")
-    return await browser.get(url, new_tab=True)
+    return await open_background_tab(browser, url)
 
 
 async def wait_for_element(tab: "uc.Tab", selectors: list[str], timeout: float = 10.0) -> "uc.Element | None":
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+    start_time = time.monotonic()
+    while time.monotonic() - start_time < timeout:
         for selector in selectors:
             try:
                 el = await tab.select(selector)
@@ -374,8 +1256,8 @@ async def wait_for_element(tab: "uc.Tab", selectors: list[str], timeout: float =
 
 
 async def wait_for_last_element(tab: "uc.Tab", selectors: list[str], timeout: float = 10.0) -> "uc.Element | None":
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+    start_time = time.monotonic()
+    while time.monotonic() - start_time < timeout:
         for selector in selectors:
             try:
                 els = await tab.select_all(selector)
@@ -399,13 +1281,9 @@ async def count_elements(tab: "uc.Tab", selectors: list[str]) -> int:
     return count
 
 
-async def sleep_jitter(min_seconds: float, max_seconds: float) -> None:
-    await asyncio.sleep(random.uniform(min_seconds, max_seconds))
-
-
 async def wait_for_page_ready(tab: "uc.Tab", timeout: float = 20.0) -> bool:
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+    start_time = time.monotonic()
+    while time.monotonic() - start_time < timeout:
         try:
             ready_state = await tab.evaluate("document.readyState")
             if ready_state == "complete":
@@ -416,34 +1294,54 @@ async def wait_for_page_ready(tab: "uc.Tab", timeout: float = 20.0) -> bool:
     return False
 
 
+async def prepare_provider_composer(tab: "uc.Tab", provider: str) -> None:
+    """Apply provider-owned settings needed for reliable normal chat."""
+    if provider != "kimi":
+        return
+
+    preferred_model = "K2.6"
+    current = await tab.evaluate(
+        "document.querySelector('.current-model')?.innerText?.trim() || ''"
+    )
+    if preferred_model in (current or ""):
+        return
+
+    await tab.evaluate("document.querySelector('.current-model')?.click()")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        selected = await tab.evaluate(f"""
+        (() => {{
+            const item = Array.from(document.querySelectorAll('.model-item')).find(
+                element => (element.innerText || '').includes({json.dumps(preferred_model)})
+            );
+            if (!item) return false;
+            item.click();
+            return true;
+        }})()
+        """)
+        if selected:
+            break
+        await asyncio.sleep(0.2)
+    else:
+        raise RuntimeError("kimi_preferred_model_unavailable")
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        current = await tab.evaluate(
+            "document.querySelector('.current-model')?.innerText?.trim() || ''"
+        )
+        if preferred_model in (current or ""):
+            log(f"Selected reliable Kimi model: {preferred_model}")
+            return
+        await asyncio.sleep(0.2)
+    raise RuntimeError("kimi_preferred_model_selection_unconfirmed")
+
+
 async def scroll_to_bottom(tab: "uc.Tab") -> None:
     try:
         await tab.evaluate("window.scrollTo(0, document.body.scrollHeight)")
     except Exception:
         pass
-
-
-async def maybe_click_new_chat(tab: "uc.Tab", rule: dict[str, Any], provider: str) -> bool:
-    new_chat_rule = rule.get("new_chat") or {}
-    selectors = get_selectors(new_chat_rule)
-    if not selectors:
-        return False
-
-    log(f"Looking for new chat control for {provider} using selectors: {selectors}")
-    new_chat_el = await wait_for_element(tab, selectors, timeout=8.0)
-    if not new_chat_el:
-        log(f"New chat control not found for {provider}. Continuing on the current page.")
-        return False
-
-    try:
-        await new_chat_el.click()
-        await wait_for_page_ready(tab, timeout=15.0)
-        await sleep_jitter(0.8, 1.8)
-        log(f"Clicked new chat control for {provider}.")
-        return True
-    except Exception as e:
-        log(f"Failed to click new chat control for {provider}: {str(e)}")
-        return False
 
 
 async def insert_prompt_text(tab: "uc.Tab", input_el: "uc.Element", prompt: str, provider: str = "") -> str:
@@ -459,7 +1357,57 @@ async def insert_prompt_text(tab: "uc.Tab", input_el: "uc.Element", prompt: str,
     except Exception as e:
         log(f"Failed to clear input (non-fatal): {str(e)}")
 
-    if len(prompt) < 900:
+    if provider in {"deepseek", "kimi"} and cdp is not None:
+        # These composers keep framework-owned editor state that a direct DOM
+        # value assignment does not reliably update. CDP insertText follows the
+        # browser's native editing path without slow per-character automation.
+        await tab.send(cdp.input_.dispatch_key_event(
+            "rawKeyDown",
+            modifiers=4,
+            key="a",
+            code="KeyA",
+            windows_virtual_key_code=65,
+            native_virtual_key_code=0,
+        ))
+        await tab.send(cdp.input_.dispatch_key_event(
+            "keyUp",
+            modifiers=4,
+            key="a",
+            code="KeyA",
+            windows_virtual_key_code=65,
+            native_virtual_key_code=0,
+        ))
+        await tab.send(cdp.input_.dispatch_key_event(
+            "keyDown",
+            key="Backspace",
+            code="Backspace",
+            windows_virtual_key_code=8,
+            native_virtual_key_code=51,
+        ))
+        await tab.send(cdp.input_.dispatch_key_event(
+            "keyUp",
+            key="Backspace",
+            code="Backspace",
+            windows_virtual_key_code=8,
+            native_virtual_key_code=51,
+        ))
+        await tab.send(cdp.input_.insert_text(prompt))
+        await asyncio.sleep(0.2)
+        visible_length = await tab.evaluate("""
+        (() => {
+            const el = document.activeElement;
+            if (!el) return 0;
+            const current = el.isContentEditable ? el.innerText : el.value;
+            return current ? current.length : 0;
+        })()
+        """)
+        if int(visible_length or 0) < min(len(prompt), 100):
+            raise RuntimeError(
+                f"native_prompt_insert_failed:{provider}: "
+                f"visible_length={visible_length}, expected_length={len(prompt)}"
+            )
+        method = "cdp_insert_text"
+    elif 0 < len(prompt) <= KEYBOARD_TYPING_MAX_LENGTH:
         await input_el.send_keys(prompt)
         method = "typed"
     else:
@@ -558,47 +1506,83 @@ async def insert_prompt_text(tab: "uc.Tab", input_el: "uc.Element", prompt: str,
 
 async def paste_prompt_text(tab: "uc.Tab", input_el: "uc.Element", prompt: str) -> tuple[bool, int]:
     """Paste long prompt text into the focused composer and verify visible length."""
-    previous_clipboard = read_clipboard()
-    _set_clipboard(prompt)
-    try:
-        await input_el.focus()
-        await asyncio.sleep(0.1)
-        if cdp is None:
-            return False, 0
-        await tab.send(cdp.input_.dispatch_key_event(
-            "rawKeyDown",
-            modifiers=4,
-            key="v",
-            code="KeyV",
-            windows_virtual_key_code=86,
-            native_virtual_key_code=9,
-        ))
-        await tab.send(cdp.input_.dispatch_key_event(
-            "keyUp",
-            modifiers=4,
-            key="v",
-            code="KeyV",
-            windows_virtual_key_code=86,
-            native_virtual_key_code=9,
-        ))
-        await asyncio.sleep(0.8)
-        length_raw = await tab.evaluate("""
-        (() => {
-            const el = document.activeElement;
-            if (!el) return 0;
-            const current = (el.contentEditable === 'true' || el.getAttribute('contenteditable') === 'true')
-                ? el.innerText
-                : el.value;
-            return current ? current.length : 0;
-        })()
-        """)
+    async with CLIPBOARD_LOCK:
+        previous_clipboard = read_clipboard()
+        _set_clipboard(prompt)
         try:
-            visible_length = int(length_raw or 0)
+            await input_el.focus()
+            await asyncio.sleep(0.1)
+            if cdp is None:
+                return False, 0
+            await tab.send(cdp.input_.dispatch_key_event(
+                "rawKeyDown",
+                modifiers=4,
+                key="v",
+                code="KeyV",
+                windows_virtual_key_code=86,
+                native_virtual_key_code=9,
+            ))
+            await tab.send(cdp.input_.dispatch_key_event(
+                "keyUp",
+                modifiers=4,
+                key="v",
+                code="KeyV",
+                windows_virtual_key_code=86,
+                native_virtual_key_code=9,
+            ))
+            await asyncio.sleep(0.3)
+            length_raw = await tab.evaluate("""
+            (() => {
+                const el = document.activeElement;
+                if (!el) return 0;
+                const current = (el.contentEditable === 'true' || el.getAttribute('contenteditable') === 'true')
+                    ? el.innerText
+                    : el.value;
+                return current ? current.length : 0;
+            })()
+            """)
+            try:
+                visible_length = int(length_raw or 0)
+            except Exception:
+                visible_length = 0
+            return visible_length >= min(len(prompt), 100), visible_length
+        finally:
+            _set_clipboard(previous_clipboard)
+
+
+async def wait_for_send_ready(
+    tab: "uc.Tab",
+    input_selectors: list[str],
+    send_selectors: list[str],
+    timeout: float = 5.0,
+) -> bool:
+    """Wait for prompt text plus an enabled send control, without fixed sleeps."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            ready = await tab.evaluate(f"""
+            (() => {{
+                const inputSelectors = {json.dumps(input_selectors)};
+                const sendSelectors = {json.dumps(send_selectors)};
+                const input = inputSelectors.map(selector => document.querySelector(selector)).find(Boolean);
+                const send = sendSelectors.map(selector => document.querySelector(selector)).find(Boolean);
+                if (!input || !send) return false;
+                const value = input.isContentEditable ? input.innerText : input.value;
+                const style = window.getComputedStyle(send);
+                const visible = send.getBoundingClientRect().width > 0 &&
+                    send.getBoundingClientRect().height > 0 &&
+                    style.display !== 'none' && style.visibility !== 'hidden';
+                const disabled = send.disabled || send.getAttribute('aria-disabled') === 'true' ||
+                    send.classList.contains('disabled');
+                return !!(value && value.trim() && visible && !disabled);
+            }})()
+            """)
+            if ready:
+                return True
         except Exception:
-            visible_length = 0
-        return visible_length >= min(len(prompt), 100), visible_length
-    finally:
-        _set_clipboard(previous_clipboard)
+            pass
+        await asyncio.sleep(0.1)
+    return False
 
 
 async def send_prompt_on_loaded_tab(
@@ -608,22 +1592,14 @@ async def send_prompt_on_loaded_tab(
     rule: dict[str, Any],
     provider_states: dict[str, dict[str, Any]],
     session_id: str,
+    input_el: Any | None = None,
 ) -> bool:
     input_selectors = get_selectors(rule.get("input"))
-    log(f"Locating input textbox using selectors: {input_selectors}")
-    input_el = await wait_for_element(tab, input_selectors, timeout=8)
+    if input_el is None:
+        log(f"Locating input textbox using selectors: {input_selectors}")
+        input_el = await wait_for_element(tab, input_selectors, timeout=8)
     if not input_el:
         log(f"Error: Input textbox not found for {provider}")
-        provider_states[provider]["status"] = "error"
-        provider_states[provider]["reason"] = "input_textbox_not_found"
-        return False
-
-    await maybe_click_new_chat(tab, rule, provider)
-
-    # Re-check after any new-chat navigation.
-    input_el = await wait_for_element(tab, input_selectors, timeout=8)
-    if not input_el:
-        log(f"Error: Input textbox not found for {provider} after new-chat navigation")
         provider_states[provider]["status"] = "error"
         provider_states[provider]["reason"] = "input_textbox_not_found"
         return False
@@ -647,10 +1623,10 @@ async def send_prompt_on_loaded_tab(
         "promptNodeId": session_id,
     })
 
-    await sleep_jitter(1.0, 3.0)
-
     send_selectors = get_selectors(rule.get("send"))
     prompt_submitted = False
+    send_ready = await wait_for_send_ready(tab, input_selectors, send_selectors, timeout=5.0)
+    log(f"Send readiness for {provider}: {send_ready}")
 
     log(f"Try 1: Clicking send button using selectors: {send_selectors}")
     send_el = await wait_for_element(tab, send_selectors, timeout=3)
@@ -715,8 +1691,9 @@ async def send_prompt_on_loaded_tab(
         except Exception as e:
             log(f"Keydown Enter dispatch failed: {str(e)}")
 
-    log("Running final 12s prompt echo verification...")
-    prompt_echo_verified = await wait_until_user_prompt_appears(tab, provider, prompt, before_sig, timeout=12.0)
+    prompt_echo_verified = prompt_submitted or await wait_until_user_prompt_appears(
+        tab, provider, prompt, before_sig, timeout=4.0
+    )
     log(f"Prompt echo verified: {prompt_echo_verified}")
 
     after_send_sig = await get_conversation_signature(tab, provider)
@@ -751,6 +1728,33 @@ def _hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+def completion_contract(prompt: str, session_id: str) -> tuple[str, str, bool]:
+    """Return submitted prompt, positive final marker, and whether to strip it."""
+    if "PEGASUS_COMPLETE" in prompt:
+        return prompt, "PEGASUS_COMPLETE", False
+    digest = hashlib.sha256(
+        f"{session_id}\0{prompt}".encode("utf-8", errors="replace")
+    ).hexdigest()[:12].upper()
+    marker = f"PEGASUS_COMPLETE_{digest}"
+    contracted_prompt = (
+        "Complete the user request between USER_REQUEST tags.\n"
+        "The completion marker below is transport metadata, not part of the "
+        "requested answer. Even if the request asks for exact wording or says "
+        "to end with other text, append the marker on its own final line after "
+        "the complete answer. Do not write anything after the marker.\n\n"
+        f"<USER_REQUEST>\n{prompt.rstrip()}\n</USER_REQUEST>\n\n"
+        f"Required final transport line: {marker}"
+    )
+    return contracted_prompt, marker, True
+
+
+def remove_completion_marker(text: str, marker: str) -> str:
+    marker_index = text.rfind(marker)
+    if marker_index < 0:
+        return text.strip()
+    return text[:marker_index].rstrip()
+
+
 async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, Any]:
     """Capture the current conversation state BEFORE sending a prompt.
 
@@ -761,6 +1765,7 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
     """
     sig = {
         "assistant_count": 0,
+        "user_count": 0,
         "last_assistant_text_hash": "",
         "last_user_text_hash": "",
     }
@@ -799,6 +1804,7 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
                 const lastU = users.length ? users[users.length - 1] : null;
                 return JSON.stringify({
                     assistant_count: assistants.length,
+                    user_count: users.length,
                     last_assistant_text: lastA ? lastA.innerText.trim() : '',
                     last_user_text: lastU ? lastU.innerText.trim() : ''
                 });
@@ -808,6 +1814,32 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
             if raw:
                 data = json.loads(raw)
                 sig["assistant_count"] = data.get("assistant_count", 0)
+                sig["user_count"] = data.get("user_count", 0)
+                sig["last_assistant_text_hash"] = _hash_text(data.get("last_assistant_text", ""))
+                sig["last_user_text_hash"] = _hash_text(data.get("last_user_text", ""))
+
+        elif provider == "qwen":
+            js = """
+            (() => {
+                const assistants = Array.from(document.querySelectorAll('.qwen-chat-message-assistant'));
+                const users = Array.from(document.querySelectorAll('.qwen-chat-message-user'));
+                const lastA = assistants.length ? assistants[assistants.length - 1] : null;
+                const lastU = users.length ? users[users.length - 1] : null;
+                const assistantContent = lastA ? lastA.querySelector('.response-message-content') : null;
+                const userContent = lastU ? lastU.querySelector('.user-message-content') : null;
+                return JSON.stringify({
+                    assistant_count: assistants.length,
+                    user_count: users.length,
+                    last_assistant_text: assistantContent ? assistantContent.innerText.trim() : '',
+                    last_user_text: userContent ? userContent.innerText.trim() : ''
+                });
+            })()
+            """
+            raw = await tab.evaluate(js)
+            if raw:
+                data = json.loads(raw)
+                sig["assistant_count"] = data.get("assistant_count", 0)
+                sig["user_count"] = data.get("user_count", 0)
                 sig["last_assistant_text_hash"] = _hash_text(data.get("last_assistant_text", ""))
                 sig["last_user_text_hash"] = _hash_text(data.get("last_user_text", ""))
 
@@ -971,13 +2003,17 @@ async def wait_until_user_prompt_appears(
     the first 40 chars of the prompt (to handle truncation/formatting).
     """
     prompt_prefix = prompt[:40].strip().lower()
-    start_time = time.time()
+    start_time = time.monotonic()
 
-    while time.time() - start_time < timeout:
+    while time.monotonic() - start_time < timeout:
         try:
             new_sig = await get_conversation_signature(tab, provider)
             # The user text hash should have changed
-            if new_sig["last_user_text_hash"] != before_sig["last_user_text_hash"]:
+            if (
+                new_sig.get("user_count", 0) > before_sig.get("user_count", 0)
+                or new_sig["last_user_text_hash"]
+                != before_sig["last_user_text_hash"]
+            ):
                 # Verify the new user message contains our prompt prefix
                 js = _get_last_user_text_js(provider)
                 if js:
@@ -1051,6 +2087,14 @@ def _get_last_user_text_js(provider: str) -> str:
                 return content ? content.innerText.trim() : last.innerText.trim();
             })()
         """,
+        "qwen": """
+        (() => {
+            const users = Array.from(document.querySelectorAll('.qwen-chat-message-user'));
+            const last = users.length ? users[users.length - 1] : null;
+            const content = last ? last.querySelector('.user-message-content') : null;
+            return content ? content.innerText.trim() : '';
+        })()
+        """,
         "smoke": """
             (() => {
                 const users = Array.from(document.querySelectorAll('.user-turn'));
@@ -1074,9 +2118,9 @@ async def wait_until_new_assistant_response(
       - assistant_count increased, OR
       - last_assistant_text_hash changed
     """
-    start_time = time.time()
+    start_time = time.monotonic()
 
-    while time.time() - start_time < timeout:
+    while time.monotonic() - start_time < timeout:
         try:
             new_sig = await get_conversation_signature(tab, provider)
             if (new_sig["assistant_count"] > before_sig["assistant_count"] or
@@ -1090,10 +2134,165 @@ async def wait_until_new_assistant_response(
     return False
 
 
+async def dismiss_safe_interruptions(tab: "uc.Tab", rule: dict | None = None) -> int:
+    """Dismiss non-auth overlays using conservative, reversible controls only.
+
+    Login, account verification, CAPTCHA, and security dialogs are intentionally
+    left for the user.  The pass is safe to repeat while a response is running.
+    """
+    dismissed = 0
+    try:
+        raw = await tab.evaluate("""
+        JSON.stringify((() => {
+            const visible = el => {
+                if (!el) return false;
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return rect.width > 0 && rect.height > 0 &&
+                    style.display !== 'none' && style.visibility !== 'hidden';
+            };
+            const blocked = /sign in|log in|login|verify|verification|captcha|choose an account|two-factor|security check/i;
+            const safeLabels = new Set([
+                'close', 'dismiss', 'not now', 'maybe later', 'no thanks',
+                'got it', 'skip', 'accept all', 'accept cookies'
+            ]);
+            const roots = Array.from(document.querySelectorAll(
+                '[role="dialog"], [aria-modal="true"], .modal, .ant-modal, .el-dialog, div.dialog-container, [class*="cookie" i], [id*="cookie" i]'
+            )).filter(visible);
+            let count = 0;
+            for (const root of roots) {
+                if (blocked.test(root.innerText || '')) continue;
+                const controls = Array.from(root.querySelectorAll('button, [role="button"]')).filter(visible);
+                const target = controls.find(control => {
+                    const aria = (control.getAttribute('aria-label') || '').trim().toLowerCase();
+                    const title = (control.getAttribute('title') || '').trim().toLowerCase();
+                    const text = (control.innerText || '').trim().toLowerCase();
+                    return safeLabels.has(aria) || safeLabels.has(title) || safeLabels.has(text) ||
+                        /(^|[-_ ])close([-_ ]|$)/i.test(control.getAttribute('data-testid') || '');
+                });
+                if (target) {
+                    target.click();
+                    count += 1;
+                }
+                if (count >= 3) break;
+            }
+            return count;
+        })())
+        """)
+        dismissed += int(json.loads(raw) if isinstance(raw, str) else (raw or 0))
+    except Exception:
+        pass
+
+    dismiss_js = (rule or {}).get("dismiss_js")
+    if dismiss_js:
+        try:
+            await tab.evaluate(dismiss_js)
+        except Exception:
+            pass
+    if dismissed:
+        log(f"Dismissed {dismissed} safe page interruption(s).")
+    return dismissed
+
+
+async def get_response_activity(tab: "uc.Tab", provider: str) -> dict[str, Any]:
+    """Return active-generation and positive final-action signals for a provider."""
+    try:
+        raw = await tab.evaluate(f"""
+        JSON.stringify((() => {{
+            const provider = {json.dumps(provider)};
+            const visible = el => {{
+                if (!el) return false;
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return rect.width > 0 && rect.height > 0 &&
+                    style.display !== 'none' && style.visibility !== 'hidden';
+            }};
+            const anyVisible = selector => Array.from(document.querySelectorAll(selector)).some(visible);
+            const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(visible);
+            const stopVisible = buttons.some(button => {{
+                const label = `${{button.getAttribute('aria-label') || ''}} ${{button.innerText || ''}}`.trim().toLowerCase();
+                return label === 'stop' || label.includes('stop generating') ||
+                    label.includes('stop answering') || label.includes('stop streaming') ||
+                    label.includes('cancel generation');
+            }});
+            let active = stopVisible;
+            let finalSignal = false;
+
+            if (provider === 'chatgpt') {{
+                const turns = Array.from(document.querySelectorAll('section[data-testid^="conversation-turn-"]'));
+                const assistants = turns.filter(turn => turn.querySelector('[data-message-author-role="assistant"]'));
+                const last = assistants.at(-1);
+                active = active || anyVisible('[data-testid="stop-button"]');
+                finalSignal = !!last && Array.from(last.querySelectorAll(
+                    'button[data-testid="copy-turn-action-button"][aria-label="Copy response"]'
+                )).some(visible);
+                const continueGenerating = buttons.some(button => /continue generating/i.test(`${{button.getAttribute('aria-label') || ''}} ${{button.innerText || ''}}`));
+                active = active || continueGenerating;
+            }} else if (provider === 'claude') {{
+                active = active || anyVisible('[data-is-streaming="true"]');
+                finalSignal = anyVisible('button[data-testid="action-bar-copy"][aria-label="Copy"]:not([tabindex="-1"])');
+            }} else if (provider === 'gemini') {{
+                const responses = Array.from(document.querySelectorAll('model-response'));
+                const last = responses.at(-1);
+                active = active || anyVisible('thinking-overlay, [aria-busy="true"]');
+                finalSignal = !!last && Array.from(last.querySelectorAll('copy-button button[aria-label="Copy"], [data-test-id="copy-button"] button')).some(visible);
+            }} else if (provider === 'grok') {{
+                active = active || anyVisible('[data-is-streaming="true"], .streaming, .generating');
+                const last = document.querySelector('#last-reply-container');
+                finalSignal = !!last && Array.from(last.querySelectorAll('button[aria-label="Copy"]')).some(visible);
+            }} else if (provider === 'deepseek') {{
+                active = active || anyVisible('.ds-message-stop, .ds-stop-button');
+                const messages = Array.from(document.querySelectorAll('div.ds-message'));
+                const last = messages.filter(message => message.querySelector('.ds-assistant-message-main-content')).at(-1);
+                finalSignal = !!last && Array.from((last.parentElement || last).querySelectorAll('div[role="button"].ds-button--iconLabelTertiary')).some(visible);
+            }} else if (provider === 'kimi') {{
+                active = active || anyVisible('.segment-assistant .loading, .segment-assistant [data-is-streaming="true"]');
+                const messages = Array.from(document.querySelectorAll('.segment.segment-assistant, .segment-assistant'));
+                const last = messages.at(-1);
+                finalSignal = !!last && Array.from(last.querySelectorAll('.segment-assistant-actions-content .icon-button, svg[name="Copy"]')).some(visible);
+            }} else if (provider === 'zai') {{
+                const thinking = buttons.some(button => /skip thinking/i.test(
+                    `${{button.getAttribute('aria-label') || ''}} ${{button.innerText || ''}}`
+                ));
+                active = active || thinking || anyVisible(
+                    '[data-is-streaming="true"], .streaming, .generating, .loading, .shimmer'
+                );
+                const messages = Array.from(document.querySelectorAll('div[id^="message-"]'))
+                    .filter(message => message.querySelector('div.chat-assistant'));
+                const lastMessage = messages.at(-1);
+                const last = lastMessage?.querySelector('div.chat-assistant');
+                const lastText = (last?.innerText || '').trim();
+                finalSignal = !active && !!last && lastText.length > 0 &&
+                    !/^thinking\\.{0,3}\\s*skip$/i.test(lastText) &&
+                    Array.from(lastMessage.querySelectorAll('button.copy-response-button')).some(visible);
+            }} else if (provider === 'qwen') {{
+                active = active || anyVisible('.ant-btn-loading, [data-is-streaming="true"], .streaming, .generating, .loading, .shimmer');
+                const assistants = Array.from(document.querySelectorAll('.qwen-chat-message-assistant'));
+                const last = assistants.at(-1);
+                finalSignal = !!last && Array.from(last.querySelectorAll(
+                    '.response-message-footer [aria-label="Copy"], button.copy-response-button, [aria-label*="复制"]'
+                )).some(visible);
+            }}
+            return {{ active, finalSignal }};
+        }})())
+        """)
+        if raw:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            return {
+                "active": bool(data.get("active", False)),
+                "final_signal": bool(data.get("finalSignal", False)),
+            }
+    except Exception as exc:
+        log(f"[{provider}] Could not read generation activity: {exc}")
+    return {"active": False, "final_signal": False}
+
+
 async def wait_until_response_finished(
     tab: "uc.Tab",
     provider: str,
+    rule: dict | None = None,
     timeout: float = 120.0,
+    expected_marker: str | None = None,
 ) -> bool:
     """Wait until the assistant response has finished streaming.
 
@@ -1102,147 +2301,47 @@ async def wait_until_response_finished(
     indicators are gone. This prevents copying partial answers while the model
     is still writing.
     """
-    start_time = time.time()
-    last_text = ""
-    stable_since = 0.0
-    last_focus_time = 0.0
-    stable_seconds = 6.0
+    start_time = time.monotonic()
+    last_dismiss_time = 0.0
+    tracker = ResponseCompletionTracker()
 
-    while time.time() - start_time < timeout:
+    while time.monotonic() - start_time < timeout:
         try:
-            # Stagger tab focus checks to avoid focus-stealing collisions (4-second intervals)
-            now = time.time()
-            if now - last_focus_time > 4.0:
-                try:
-                    await tab.activate()
-                    last_focus_time = now
-                except Exception:
-                    pass
-
+            now = time.monotonic()
             current_text = await extract_response_text(tab, provider)
+            page_error = await get_provider_page_error_reason(tab, provider)
+            if page_error:
+                raise ProviderPageError(page_error)
+            if now - last_dismiss_time > 3.0:
+                await dismiss_safe_interruptions(tab, rule)
+                last_dismiss_time = now
 
-            # Determine status indicators
-            busy = False
-            stop_or_cancel = False
-            thinking = False
-
-            if provider == "chatgpt":
-                status_str = await tab.evaluate("""
-                JSON.stringify((() => {
-                    const stopSelectors = [
-                        'button[aria-label="Stop generating"]',
-                        'button[aria-label="Stop streaming"]',
-                        'button[data-testid="stop-button"]'
-                    ];
-                    const hasStopSelector = stopSelectors.some(sel => !!document.querySelector(sel));
-                    const buttons = Array.from(document.querySelectorAll('button'));
-                    const hasStopLabel = buttons.some(button => {
-                        const label = `${button.getAttribute('aria-label') || ''} ${button.innerText || ''}`.toLowerCase();
-                        return label.includes('stop generating') || label.includes('stop streaming') || label.trim() === 'stop';
-                    });
-                    return {
-                        stopOrCancel: hasStopSelector || hasStopLabel
-                    };
-                })())
-                """)
-                if status_str:
-                    status = json.loads(status_str)
-                    stop_or_cancel = status.get("stopOrCancel", False)
-
-            elif provider == "claude":
-                is_streaming = await tab.evaluate(
-                    "!!document.querySelector('[data-is-streaming=\\\"true\\\"]')"
+            activity = await get_response_activity(tab, provider)
+            marker_present = bool(
+                expected_marker and expected_marker in current_text
+            )
+            if tracker.observe(
+                current_text,
+                activity["active"] and not marker_present,
+                activity["final_signal"] or marker_present,
+                now,
+                allow_quiet_fallback=False,
+            ):
+                log(
+                    f"[{provider}] Response finished successfully "
+                    "(positive final response action, no active indicators)"
                 )
-                stop_or_cancel = bool(is_streaming)
+                return True
 
-            elif provider == "deepseek":
-                is_streaming = await tab.evaluate(
-                    "!!document.querySelector('.ds-message-stop, .ds-stop-button, button.ds-button--primary')"
-                )
-                stop_or_cancel = bool(is_streaming)
-
-            elif provider == "gemini":
-                status_str = await tab.evaluate("""
-                JSON.stringify((() => {
-                    const busyEl = document.querySelector('[aria-busy="true"], .generating, .loading');
-                    const busy = !!busyEl;
-                    const buttons = Array.from(document.querySelectorAll('button'));
-                    const hasStopOrCancel = buttons.some(button => {
-                        const label = `${button.getAttribute('aria-label') || ''} ${button.innerText || ''}`.toLowerCase();
-                        return label.includes('stop') || label.includes('cancel');
-                    });
-                    const overlay = document.querySelector('thinking-overlay');
-                    const hasThinkingOverlay = !!(overlay && (overlay.children.length > 0 || (overlay.innerText && overlay.innerText.trim())));
-                    return {
-                        busy: busy,
-                        stopOrCancel: hasStopOrCancel,
-                        thinking: hasThinkingOverlay
-                    };
-                })())
-                """)
-                if status_str:
-                    status = json.loads(status_str)
-                    busy = status.get("busy", False)
-                    stop_or_cancel = status.get("stopOrCancel", False)
-                    thinking = status.get("thinking", False)
-
-            elif provider in ("grok", "kimi", "zai"):
-                status_str = await tab.evaluate("""
-                JSON.stringify((() => {
-                    const busy = document.querySelector('[aria-busy="true"], [data-is-streaming="true"], .streaming, .generating, .loading');
-                    const buttons = Array.from(document.querySelectorAll('button'));
-                    const hasStopOrCancel = buttons.some(button => {
-                        const label = `${button.getAttribute('aria-label') || ''} ${button.innerText || ''}`.toLowerCase();
-                        return label.includes('stop generating') || label.includes('stop streaming') || label.trim() === 'stop';
-                    });
-                    return {
-                        busy: !!busy,
-                        stopOrCancel: hasStopOrCancel
-                    };
-                })())
-                """)
-                if status_str:
-                    status = json.loads(status_str)
-                    busy = status.get("busy", False)
-                    stop_or_cancel = status.get("stopOrCancel", False)
-
-            # Determine reset reason
-            reset_reason = None
-            if not current_text:
-                reset_reason = "empty response text"
-            elif current_text != last_text:
-                reset_reason = f"text changed (len: {len(last_text)} -> {len(current_text)})"
-            elif busy:
-                reset_reason = "busy/loading indicator active"
-            elif stop_or_cancel:
-                reset_reason = "stop/cancel button visible"
-            elif thinking:
-                reset_reason = "thinking overlay active"
-
-            if reset_reason:
-                if stable_since != 0.0:
-                    log(f"[{provider}] Stability timer reset: {reset_reason}")
-                stable_since = 0.0
-                last_text = current_text
-            else:
-                if stable_since == 0.0:
-                    stable_since = time.time()
-                    log(f"[{provider}] Stability timer started (waiting for {stable_seconds}s stability)")
-
-            if stable_since > 0.0:
-                elapsed = time.time() - stable_since
-                if elapsed >= stable_seconds:
-                    log(f"[{provider}] Response finished successfully (stable for {elapsed:.1f}s, no active indicators)")
-                    return True
-
+        except ProviderPageError:
+            raise
         except Exception as e:
             log(f"[{provider}] Error in wait_until_response_finished tick: {str(e)}")
 
         await asyncio.sleep(0.8)
 
-    # Timeout: accept whatever we have if there's any text
-    log(f"[{provider}] Wait timed out after {timeout}s. Accept final text state.")
-    return bool(last_text)
+    log(f"[{provider}] Wait timed out after {timeout}s without confirmed completion.")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1353,6 +2452,17 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
             """)
             return text or ""
 
+        elif provider == "qwen":
+            text = await tab.evaluate("""
+            (() => {
+                const assistants = Array.from(document.querySelectorAll('.qwen-chat-message-assistant'));
+                const last = assistants.length ? assistants[assistants.length - 1] : null;
+                const content = last ? last.querySelector('.response-message-content') : null;
+                return content ? content.innerText.trim() : '';
+            })()
+            """)
+            return text or ""
+
     except Exception:
         pass
 
@@ -1372,14 +2482,13 @@ async def extract_response_text_with_fallback(
     # PRIMARY: Direct DOM extraction
     direct_text = await extract_response_text(tab, provider)
     if direct_text:
-        # Sync clipboard so manual paste still works
-        _set_clipboard(direct_text)
         if provider == "chatgpt":
             log(f"[ChatGPT] Extracted via DOM (primary). Hash: {hashlib.sha256(direct_text.encode('utf-8', errors='replace')).hexdigest()[:16]}")
         return direct_text, "direct_dom"
 
     # FALLBACK: Legacy click-based copy for providers where DOM extraction failed
-    clipboard_text = await _clipboard_click_fallback(tab, capture_rule, prompt=prompt)
+    async with CLIPBOARD_LOCK:
+        clipboard_text = await _clipboard_click_fallback(tab, capture_rule, prompt=prompt)
     if clipboard_text:
         if provider == "chatgpt":
             log(f"[ChatGPT] Extracted via clipboard (fallback). Hash: {hashlib.sha256(clipboard_text.encode('utf-8', errors='replace')).hexdigest()[:16]}")
@@ -1406,11 +2515,11 @@ async def _poll_and_verify_clipboard(
     poll_interval: float = 0.2
 ) -> str | None:
     """Poll pbpaste in a retry loop to check for new valid clipboard content."""
-    start_time = time.time()
+    start_time = time.monotonic()
     pre_hash = hashlib.sha256(pre_clipboard.encode("utf-8", errors="replace")).hexdigest()[:16] if pre_clipboard else "empty"
     prompt_hash = hashlib.sha256(prompt.encode("utf-8", errors="replace")).hexdigest()[:16] if prompt else "empty"
     
-    while time.time() - start_time < timeout:
+    while time.monotonic() - start_time < timeout:
         text = read_clipboard()
         if text:
             text_stripped = text.strip()
@@ -1559,17 +2668,17 @@ async def wait_for_text_stable(tab: "uc.Tab", timeout: float = 300.0):
 
 async def wait_for_generation_complete(tab: "uc.Tab", rule: dict, initial_count: int, initial_container_count: int = 0, timeout: float = 60.0) -> bool:
     if initial_count == -1:
-        await wait_for_text_stable(tab)
-        return True
+        provider = rule.get("provider", "")
+        return await wait_until_response_finished(tab, provider, rule=rule, timeout=timeout)
 
-    start_time = time.time()
+    start_time = time.monotonic()
     capture_rule = rule.get("capture") or rule.get("copy") or {}
     copy_selectors = get_selectors(capture_rule)
     container_selector = capture_rule.get("container")
     copy_js = capture_rule.get("copy_js")
 
     # Wait until count increases
-    while time.time() - start_time < timeout:
+    while time.monotonic() - start_time < timeout:
         current_count = await count_elements(tab, copy_selectors)
         current_container_count = 0
         if container_selector:
@@ -1638,8 +2747,145 @@ def emit_session_event(session_id: str, event: dict[str, Any]) -> None:
     except Exception:
         pass
 
+
+def sanitize_fixture_text(text: str) -> str:
+    text = re.sub(
+        r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        "[REDACTED_EMAIL]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"Bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    text = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b",
+        "[REDACTED_TOKEN]",
+        text,
+    )
+    return text
+
+
+async def capture_failure_fixture(
+    tab: Any | None,
+    provider: str,
+    session_id: str,
+    rule: dict[str, Any] | None,
+    state: dict[str, Any],
+) -> None:
+    fixture_dir = (
+        Path(tempfile.gettempdir())
+        / "Pegasus"
+        / "Fixtures"
+        / session_id
+        / provider
+    )
+    try:
+        fixture_dir.mkdir(parents=True, exist_ok=True)
+        selectors: list[str] = []
+        for section_name in ("input", "send", "response", "capture", "copy"):
+            selectors.extend(get_selectors((rule or {}).get(section_name)))
+        selectors.extend([
+            "[data-message-author-role='assistant']",
+            "[data-is-streaming='true']",
+            "[aria-busy='true']",
+            "button",
+        ])
+        selectors = list(dict.fromkeys(selectors))
+
+        probe: dict[str, Any] = {
+            "provider": provider,
+            "reason": state.get("reason"),
+            "status": state.get("status"),
+            "selectors": [],
+            "activeGeneration": False,
+            "finalResponse": False,
+        }
+        if tab is not None:
+            probe_raw = await asyncio.wait_for(tab.evaluate(f"""
+                JSON.stringify((() => {{
+                    const selectors = {json.dumps(selectors)};
+                    const visible = el => !!el && !!(
+                        el.offsetWidth || el.offsetHeight || el.getClientRects().length
+                    );
+                    return {{
+                        url: location.href,
+                        title: document.title,
+                        bodyTextLength: (document.body?.innerText || '').length,
+                        selectors: selectors.map(selector => {{
+                            const elements = Array.from(document.querySelectorAll(selector));
+                            return {{
+                                selector,
+                                matchCount: elements.length,
+                                visibleCount: elements.filter(visible).length,
+                                enabledCount: elements.filter(el => !el.disabled).length,
+                                extractedTextLength: elements.reduce(
+                                    (length, el) => length + (
+                                        el.innerText || el.value || el.textContent || ''
+                                    ).length,
+                                    0
+                                )
+                            }};
+                        }})
+                    }};
+                }})())
+            """), timeout=4.0)
+            if isinstance(probe_raw, str):
+                probe.update(json.loads(probe_raw))
+            activity = await asyncio.wait_for(
+                get_response_activity(tab, provider),
+                timeout=4.0,
+            )
+            probe["activeGeneration"] = activity["active"]
+            probe["finalResponse"] = activity["final_signal"]
+            html = await asyncio.wait_for(
+                tab.evaluate("document.documentElement.outerHTML"),
+                timeout=4.0,
+            )
+            if isinstance(html, str):
+                (fixture_dir / "outer.html").write_text(
+                    sanitize_fixture_text(html),
+                    encoding="utf-8",
+                )
+            try:
+                await asyncio.wait_for(
+                    tab.save_screenshot(fixture_dir / "screenshot.png"),
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                (fixture_dir / "screenshot_error.txt").write_text(
+                    str(exc),
+                    encoding="utf-8",
+                )
+
+        (fixture_dir / "selector_state_probe.json").write_text(
+            json.dumps(probe, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (fixture_dir / "extracted_result.json").write_text(
+            json.dumps(state, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        events_file = get_session_events_file(session_id)
+        if events_file.exists():
+            shutil.copyfile(events_file, fixture_dir / "timeline.jsonl")
+        log_tail = ""
+        if LOG_FILE.exists():
+            with LOG_FILE.open("rb") as handle:
+                handle.seek(max(0, LOG_FILE.stat().st_size - 256 * 1024))
+                log_tail = handle.read().decode("utf-8", errors="replace")
+        (fixture_dir / "worker_stderr.log").write_text(
+            sanitize_fixture_text(
+                f"provider={provider} status={state.get('status')} "
+                f"reason={state.get('reason')}\n{log_tail}"
+            ),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        log(f"Failed to capture sanitised fixture for {provider}: {exc}")
+
+
 def session_error_result(command: AutomationCommand, reason: str, error: str | None = None) -> dict[str, Any]:
     session_id = command.sessionId or "default_session"
+    browser_mode = normalize_browser_mode(command.browserMode)
     providers = command.providers or ([command.provider] if command.provider else [])
     provider_payload: dict[str, Any] = {}
     for provider in providers:
@@ -1649,15 +2895,21 @@ def session_error_result(command: AutomationCommand, reason: str, error: str | N
             "status": "error",
             "reason": reason,
             "error": error or reason,
+            "browserMode": browser_mode,
         }
     return {
         "ok": False,
         "status": "failed",
         "sessionId": session_id,
+        "browserMode": browser_mode,
         "providers": provider_payload,
     }
 
-async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
+async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
+    # Kept temporarily for source-history readability; all callers use the
+    # unified concurrent implementation below.
+    return await handle_prompt_session(command)
+
     session_id = command.sessionId or "default_session"
     log(f"--- START SESSION: {session_id} (Command: {command.command}) ---")
     
@@ -1725,10 +2977,15 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
                 url = rule.get("open", {}).get("url") or rule.get("url") or PROVIDER_URLS.get(p)
                 try:
                     tab = await find_or_open_tab(browser, url, clean_stale_thread=True)
-                    log(f"Tab acquired for {p}. Activating and waiting 1.0s...")
-                    await tab.activate()
+                    log(f"Tab acquired for {p}.")
                     await wait_for_page_ready(tab, timeout=15.0)
-                    await sleep_jitter(0.8, 1.8)
+                    dismissed = await dismiss_safe_interruptions(tab, rule)
+                    if dismissed:
+                        emit_session_event(session_id, {
+                            "kind": "popup_dismissed",
+                            "provider": p,
+                            "promptNodeId": session_id,
+                        })
                     
                     # Verify input box exists
                     input_selectors = get_selectors(rule.get("input"))
@@ -1781,7 +3038,7 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
         state["phase"] = "sending"
         save_session_state(session_id, state)
 
-    # ---------------- PHASE 2: SEQUENTIAL SENDING ----------------
+    # ---------------- LEGACY PHASE 2 ----------------
     if state["phase"] == "sending":
         log("Entering Phase 2: Sending")
         async with FileLock("nodriver_session_sending", timeout=90.0):
@@ -1797,10 +3054,15 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
                 url = rule.get("open", {}).get("url") or rule.get("url") or PROVIDER_URLS.get(p)
                 try:
                     tab = await find_or_open_tab(browser, url, clean_stale_thread=True)
-                    log(f"Tab acquired for sending to {p}. Activating tab...")
-                    await tab.activate()
+                    log(f"Tab acquired for sending to {p}.")
                     await wait_for_page_ready(tab, timeout=15.0)
-                    await sleep_jitter(0.6, 1.4)
+                    dismissed = await dismiss_safe_interruptions(tab, rule)
+                    if dismissed:
+                        emit_session_event(session_id, {
+                            "kind": "popup_dismissed",
+                            "provider": p,
+                            "promptNodeId": session_id,
+                        })
                     emit_session_event(session_id, {
                         "kind": "tab_opened",
                         "provider": p,
@@ -1831,9 +3093,6 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
                         "promptNodeId": session_id,
                     })
                         
-                    delay_min, delay_max = POST_INJECTION_DELAY_OVERRIDES.get(p, (1.0, 3.0))
-                    await sleep_jitter(delay_min, delay_max)
-                    
                     # Click send
                     send_selectors = get_selectors(rule.get("send"))
                     prompt_submitted = False
@@ -1944,11 +3203,11 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
         pending_harvest = [p for p in providers if provider_states[p].get("status") == "submitted"]
         log(f"Entering Phase 3: Harvesting. Pending providers: {pending_harvest}")
         
-        start_harvest_time = time.time()
+        start_harvest_time = time.monotonic()
         # Run harvest scheduler loop (max timeout 10 minutes total).
         # Long answers can legitimately take several minutes across all providers.
-        while pending_harvest and (time.time() - start_harvest_time < 600.0):
-            elapsed = time.time() - start_harvest_time
+        while pending_harvest and (time.monotonic() - start_harvest_time < 600.0):
+            elapsed = time.monotonic() - start_harvest_time
             log(f"Harvest loop tick. Elapsed: {elapsed:.1f}s. Pending: {pending_harvest}")
             for p in list(pending_harvest):
                 rule = load_rule(p)
@@ -1962,7 +3221,6 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
                         preferred_url=provider_states[p].get("active_tab_url"),
                     )
                     await wait_for_page_ready(tab, timeout=10.0)
-                    await sleep_jitter(0.4, 1.0)
                     
                     # Check if new response appeared
                     before_sig = provider_states[p].get("before_sig", {})
@@ -1973,11 +3231,34 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
                     if new_response_appeared:
                         # Wait for streaming to finish (stable text)
                         log(f"Waiting for response text to stabilize (streaming complete) for {p}...")
-                        await wait_until_response_finished(tab, p, timeout=180.0)
+                        emit_session_event(session_id, {
+                            "kind": "response_detected",
+                            "provider": p,
+                            "promptNodeId": session_id,
+                        })
+                        emit_session_event(session_id, {
+                            "kind": "waiting_for_completion",
+                            "provider": p,
+                            "promptNodeId": session_id,
+                        })
+                        completed = await wait_until_response_finished(tab, p, rule=rule, timeout=180.0)
+                        if not completed:
+                            log(f"Completion remains unconfirmed for {p}; leaving it pending for a later harvest pass.")
+                            continue
+                        emit_session_event(session_id, {
+                            "kind": "completion_confirmed",
+                            "provider": p,
+                            "promptNodeId": session_id,
+                        })
                         
                         # Extract response text
                         capture_rule = rule.get("capture") or rule.get("copy") or {}
                         log(f"Extracting text using rule: {capture_rule}")
+                        emit_session_event(session_id, {
+                            "kind": "capturing_response",
+                            "provider": p,
+                            "promptNodeId": session_id,
+                        })
                         text, capture_method = await extract_response_text_with_fallback(tab, p, capture_rule, prompt=prompt)
                         log(f"Extracted response text length: {len(text) if text else 0} (Method: {capture_method})")
                         
@@ -2044,6 +3325,469 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
         "providers": provider_states
     }
 
+
+def record_timing(event: str, provider: str = "system") -> None:
+    log(f"timing event={event} provider={provider} monotonic={time.monotonic():.6f}")
+
+
+def ready_provider_ids(
+    providers: list[str],
+    provider_states: dict[str, dict[str, Any]],
+) -> list[str]:
+    return [
+        provider
+        for provider in providers
+        if provider_states.get(provider, {}).get("status") == "ready"
+    ]
+
+
+def council_outcome(
+    providers: list[str],
+    provider_states: dict[str, dict[str, Any]],
+) -> tuple[bool, str]:
+    successful = [
+        provider
+        for provider in providers
+        if provider_states.get(provider, {}).get("ok", False)
+    ]
+    if not successful:
+        return False, "failed"
+    if len(successful) == len(providers):
+        return True, "completed"
+    return True, "partial_success"
+
+
+async def collect_provider_operations(
+    providers: list[str],
+    operation: Callable[[str], Awaitable[dict[str, Any]]],
+    on_result: Callable[[str, dict[str, Any]], None] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Collect provider operations in completion order."""
+    async def wrapped(provider: str) -> tuple[str, dict[str, Any]]:
+        return provider, await operation(provider)
+
+    tasks = [asyncio.create_task(wrapped(provider)) for provider in providers]
+    results: list[tuple[str, dict[str, Any]]] = []
+    for task in asyncio.as_completed(tasks):
+        provider, provider_result = await task
+        results.append((provider, provider_result))
+        if on_result:
+            on_result(provider, provider_result)
+    return results
+
+
+async def preflight_provider(
+    browser: "uc.Browser",
+    provider: str,
+    session_id: str,
+    semaphore: asyncio.Semaphore,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    state: dict[str, Any] = {
+        "provider": provider,
+        "status": "pending",
+        "ok": False,
+        "text": None,
+        "reason": None,
+    }
+    rule = load_rule(provider)
+    if not rule:
+        state.update(status="error", reason="rule_not_found", error="Provider rule not found.")
+        return state, None
+
+    url = rule.get("open", {}).get("url") or rule.get("url") or PROVIDER_URLS.get(provider)
+    if not url:
+        state.update(status="error", reason="missing_provider_url", error="Provider URL not found.")
+        return state, None
+
+    record_timing("preflight_started", provider)
+    tab = None
+    try:
+        async with semaphore:
+            async with asyncio.timeout(PREFLIGHT_TIMEOUT):
+                tab = await find_or_open_tab(browser, url, clean_stale_thread=True)
+                await wait_for_page_ready(tab, timeout=15.0)
+                dismissed = await dismiss_safe_interruptions(tab, rule)
+                if dismissed:
+                    emit_session_event(session_id, {
+                        "kind": "popup_dismissed",
+                        "provider": provider,
+                        "promptNodeId": session_id,
+                    })
+                input_timeout = (
+                    15.0
+                    if _browser_mode == CDP_HIDDEN_EXPERIMENTAL
+                    else 8.0
+                )
+                input_el = await wait_for_element(
+                    tab,
+                    get_selectors(rule.get("input")),
+                    timeout=input_timeout,
+                )
+
+                if input_el:
+                    provider_error = await get_provider_page_error_reason(
+                        tab,
+                        provider,
+                    )
+                    if provider_error:
+                        state.update(
+                            status="error",
+                            reason=provider_error,
+                            error=(
+                                "Provider cannot accept a prompt in its "
+                                "current account state."
+                            ),
+                        )
+                        return state, None
+                    await prepare_provider_composer(tab, provider)
+                    input_el = await wait_for_element(
+                        tab,
+                        get_selectors(rule.get("input")),
+                        timeout=5.0,
+                    )
+                    if not input_el:
+                        raise RuntimeError("input_textbox_lost_after_provider_setup")
+                    state.update(status="ready", active_tab_url=tab.url)
+                    record_timing("preflight_ready", provider)
+                    return state, {"provider": provider, "rule": rule, "tab": tab, "input": input_el}
+
+                current_url = (tab.url or "").lower()
+                page_text = await asyncio.wait_for(tab.evaluate("document.body.innerText"), timeout=3.0)
+                page_text_lower = page_text.lower() if page_text else ""
+                login_keywords = [
+                    "log in", "sign in", "sign up", "welcome back",
+                    "login", "create account", "enter your email",
+                ]
+                is_login = any(keyword in current_url for keyword in ["login", "signin", "signup", "auth"]) or (
+                    any(keyword in page_text_lower for keyword in login_keywords) and
+                    len(page_text_lower) < 20000
+                )
+                if is_login:
+                    state.update(
+                        status="login_required",
+                        reason="login_required",
+                        error=f"Login Required: Please log in to {provider.capitalize()} in the browser window, then click Retry.",
+                    )
+                else:
+                    state.update(
+                        status="error",
+                        reason="input_textbox_not_found",
+                        error="Provider input textbox was not found.",
+                    )
+    except TimeoutError:
+        state.update(
+            status="error",
+            reason="preflight_timeout",
+            error=(
+                "Provider preflight exceeded "
+                f"{PREFLIGHT_TIMEOUT:.0f} seconds."
+            ),
+        )
+    except Exception as exc:
+        state.update(status="error", reason=str(exc), error=str(exc))
+    if tab is None:
+        domain = url.split("//")[-1].split("/")[0]
+        tab = next(
+            (candidate for candidate in browser.tabs if domain in (candidate.url or "")),
+            None,
+        )
+    await capture_failure_fixture(tab, provider, session_id, rule, state)
+    return state, None
+
+
+async def capture_submitted_provider(
+    context: dict[str, Any],
+    prompt: str,
+    session_id: str,
+    provider_states: dict[str, dict[str, Any]],
+    submission_semaphore: asyncio.Semaphore,
+) -> dict[str, Any]:
+    provider = context["provider"]
+    tab = context["tab"]
+    rule = context["rule"]
+    state = provider_states[provider]
+    timeout_seconds = PROVIDER_TIMEOUTS.get(provider, 120.0)
+    submission_prompt, expected_marker, strip_marker = completion_contract(
+        prompt,
+        session_id,
+    )
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            async with submission_semaphore:
+                submitted = await send_prompt_on_loaded_tab(
+                    tab,
+                    provider,
+                    submission_prompt,
+                    rule,
+                    provider_states,
+                    session_id,
+                    input_el=context["input"],
+                )
+                if not submitted:
+                    return state
+                record_timing("prompt_submitted", provider)
+
+            before_sig = state.get("before_sig", {})
+            if not await wait_until_new_assistant_response(
+                tab, provider, before_sig, timeout=timeout_seconds
+            ):
+                state.update(
+                    ok=False,
+                    status="error",
+                    reason="new_assistant_response_timeout",
+                    error="Timed out waiting for a new assistant response.",
+                )
+                return state
+
+            record_timing("assistant_started", provider)
+            emit_session_event(session_id, {
+                "kind": "response_detected",
+                "provider": provider,
+                "promptNodeId": session_id,
+            })
+            emit_session_event(session_id, {
+                "kind": "waiting_for_completion",
+                "provider": provider,
+                "promptNodeId": session_id,
+            })
+
+            if not await wait_until_response_finished(
+                tab,
+                provider,
+                rule=rule,
+                timeout=timeout_seconds,
+                expected_marker=expected_marker,
+            ):
+                state.update(
+                    ok=False,
+                    status="error",
+                    reason="response_completion_unconfirmed",
+                    error="Response did not reach a confirmed final state.",
+                )
+                return state
+
+            record_timing("completion_confirmed", provider)
+            emit_session_event(session_id, {
+                "kind": "completion_confirmed",
+                "provider": provider,
+                "promptNodeId": session_id,
+            })
+            emit_session_event(session_id, {
+                "kind": "capturing_response",
+                "provider": provider,
+                "promptNodeId": session_id,
+            })
+
+            capture_rule = rule.get("capture") or rule.get("copy") or {}
+            text, capture_method = await extract_response_text_with_fallback(
+                tab, provider, capture_rule, prompt=submission_prompt
+            )
+            record_timing("response_extracted", provider)
+            marker_verified = bool(text and expected_marker in text)
+            if text and strip_marker:
+                text = remove_completion_marker(text, expected_marker)
+            extracted_prompt_echo = (
+                bool(text)
+                and " ".join(text.split()) == " ".join(submission_prompt.split())
+            )
+            after_sig = await get_conversation_signature(tab, provider)
+            new_turn_verified = (
+                after_sig["assistant_count"] > before_sig.get("assistant_count", 0) or
+                (
+                    after_sig["last_assistant_text_hash"] != before_sig.get("last_assistant_text_hash", "") and
+                    after_sig["last_assistant_text_hash"] != ""
+                )
+            )
+
+            if (
+                not text
+                or not marker_verified
+                or not new_turn_verified
+                or extracted_prompt_echo
+            ):
+                if extracted_prompt_echo:
+                    failure_reason = "extraction_matched_prompt"
+                elif not marker_verified:
+                    failure_reason = "completion_marker_missing"
+                elif not text:
+                    failure_reason = "extraction_failed_no_text"
+                else:
+                    failure_reason = "stale_response_detected"
+                state.update(
+                    ok=False,
+                    status="error",
+                    reason=failure_reason,
+                    error=(
+                        "Extracted text matched the submitted prompt."
+                        if extracted_prompt_echo
+                        else (
+                            "The provider response did not include the expected completion marker."
+                            if not marker_verified
+                            else "No new final response could be verified."
+                        )
+                    ),
+                    newTurnVerified=new_turn_verified,
+                    captureMethod=capture_method,
+                )
+                return state
+
+            state.update(
+                ok=True,
+                status="success",
+                text=text,
+                captureMethod=capture_method,
+                promptEchoVerified=True,
+                newTurnVerified=True,
+                error=None,
+                reason=None,
+            )
+            emit_session_event(session_id, {
+                "kind": "response_captured",
+                "provider": provider,
+                "promptNodeId": session_id,
+                "text": text,
+                "captureMethod": capture_method,
+                "newTurnVerified": True,
+            })
+            record_timing("result_emitted", provider)
+            return state
+    except ProviderPageError as exc:
+        state.update(
+            ok=False,
+            status="error",
+            reason=str(exc),
+            error="Provider returned a terminal error instead of a response.",
+        )
+        return state
+    except TimeoutError:
+        state.update(
+            ok=False,
+            status="error",
+            reason=f"provider_timeout_{timeout_seconds}s",
+            error=f"Provider operation exceeded its {timeout_seconds:.0f}-second deadline.",
+        )
+        return state
+    except Exception as exc:
+        state.update(ok=False, status="error", reason=str(exc), error=str(exc))
+        return state
+    finally:
+        if not state.get("ok", False):
+            await capture_failure_fixture(tab, provider, session_id, rule, state)
+
+
+async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
+    """Run a session with concurrent preflight, submission, and independent capture."""
+    session_id = command.sessionId or "default_session"
+    existing = load_session_state(session_id) if command.command == "continue_prompt_session" else None
+    providers = command.providers or (existing or {}).get("providers") or (
+        [command.provider] if command.provider else []
+    )
+    prompt = command.prompt or (existing or {}).get("prompt") or ""
+    browser_mode = normalize_browser_mode(command.browserMode)
+    provider_states: dict[str, dict[str, Any]] = {}
+    state = {
+        "sessionId": session_id,
+        "promptNodeId": command.promptNodeId or session_id,
+        "prompt": prompt,
+        "browserMode": browser_mode,
+        "providers": providers,
+        "phase": "preflight",
+        "provider_states": provider_states,
+    }
+
+    if command.command == "run_prompt_session":
+        get_session_events_file(session_id).unlink(missing_ok=True)
+
+    record_timing("worker_received")
+    try:
+        browser = await get_browser(browser_mode=browser_mode)
+    except Exception as exc:
+        return session_error_result(command, f"failed_to_start_browser:{exc}", str(exc))
+    record_timing("browser_connected")
+    for provider in providers:
+        emit_session_event(session_id, {
+            "kind": "browser_connected",
+            "provider": provider,
+            "promptNodeId": command.promptNodeId or session_id,
+            "browserMode": browser_mode,
+        })
+
+    preflight_semaphore = asyncio.Semaphore(PROVIDER_CONCURRENCY)
+
+    async def run_preflight(provider: str) -> dict[str, Any]:
+        provider_state, context = await preflight_provider(
+            browser, provider, session_id, preflight_semaphore
+        )
+        return {"state": provider_state, "context": context}
+
+    contexts: dict[str, dict[str, Any]] = {}
+    def preflight_completed(provider: str, payload: dict[str, Any]) -> None:
+        provider_states[provider] = payload["state"]
+        provider_states[provider]["browserMode"] = browser_mode
+        if payload["context"] is not None:
+            contexts[provider] = payload["context"]
+        else:
+            emit_session_event(session_id, {
+                "kind": "provider_failed",
+                "provider": provider,
+                "promptNodeId": command.promptNodeId or session_id,
+                "status": payload["state"].get("status"),
+                "reason": payload["state"].get("reason"),
+                "error": payload["state"].get("error"),
+                "browserMode": browser_mode,
+            })
+        save_session_state(session_id, state)
+
+    await collect_provider_operations(providers, run_preflight, on_result=preflight_completed)
+
+    ready_providers = ready_provider_ids(providers, provider_states)
+    if not ready_providers:
+        state["phase"] = "completed"
+        state["ok"] = False
+        save_session_state(session_id, state)
+        status = "login_required" if any(
+            provider_states[provider]["status"] == "login_required" for provider in providers
+        ) else "preflight_failed"
+        return {
+            "ok": False,
+            "status": status,
+            "sessionId": session_id,
+            "browserMode": browser_mode,
+            "providers": provider_states,
+        }
+
+    state["phase"] = "running"
+    save_session_state(session_id, state)
+    submission_semaphore = asyncio.Semaphore(PROVIDER_CONCURRENCY)
+
+    async def run_provider(provider: str) -> dict[str, Any]:
+        return await capture_submitted_provider(
+            contexts[provider],
+            prompt,
+            session_id,
+            provider_states,
+            submission_semaphore,
+        )
+
+    def provider_completed(provider: str, provider_state: dict[str, Any]) -> None:
+        provider_states[provider] = provider_state
+        save_session_state(session_id, state)
+
+    await collect_provider_operations(ready_providers, run_provider, on_result=provider_completed)
+
+    state["phase"] = "completed"
+    state["ok"], final_status = council_outcome(providers, provider_states)
+    save_session_state(session_id, state)
+    return {
+        "ok": state["ok"],
+        "status": final_status,
+        "sessionId": session_id,
+        "browserMode": browser_mode,
+        "providers": provider_states,
+    }
+
+
 async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
     if command.command in ("run_prompt_session", "continue_prompt_session"):
         try:
@@ -2072,33 +3816,15 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
         )
 
     provider_timeout = PROVIDER_TIMEOUTS.get(command.provider, 120.0)
+    browser_mode = normalize_browser_mode(command.browserMode)
 
     try:
-        browser = await get_browser()
+        browser = await get_browser(browser_mode=browser_mode)
         async with FileLock("nodriver_tab_navigation", timeout=90.0):
             tab = await find_or_open_tab(browser, provider_url, clean_stale_thread=(command.command != "wait_for_response" and command.command != "copy_latest_response"))
 
-            # Resize and move Chrome to rightmost 400px using macOS AppleScript
-            try:
-                applescript = """
-                tell application "Finder"
-                    set _bounds to bounds of window of desktop
-                    set _width to item 3 of _bounds
-                    set _height to item 4 of _bounds
-                end tell
-                tell application "Google Chrome"
-                    if (count of windows) > 0 then
-                        set bounds of front window to {(_width - 400), 0, _width, _height}
-                    end if
-                end tell
-                """
-                subprocess.Popen(["osascript", "-e", applescript])
-            except Exception:
-                pass
-
             # Wait a moment for page load
             await wait_for_page_ready(tab, timeout=15.0)
-            await sleep_jitter(0.8, 1.8)
 
             # Open Provider Command
             if command.command == "open_provider":
@@ -2136,14 +3862,9 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
                 if not command.prompt:
                     return result(ok=False, provider=command.provider, status="manual_fallback_required", reason="missing_prompt")
 
-                # Run dismiss_js to handle any popups (e.g. Z.ai busy hours)
-                dismiss_js = rule.get("dismiss_js")
-                if dismiss_js:
-                    try:
-                        await tab.evaluate(dismiss_js)
-                        await sleep_jitter(0.8, 1.4)
-                    except Exception:
-                        pass
+                # Clear safe overlays before looking for the composer. Auth,
+                # CAPTCHA, and verification dialogs are intentionally preserved.
+                await dismiss_safe_interruptions(tab, rule)
 
                 input_selectors = get_selectors(rule.get("input"))
                 input_el = await wait_for_element(tab, input_selectors, timeout=15)
@@ -2176,9 +3897,6 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
                 before_sig = await get_conversation_signature(tab, command.provider)
 
                 await insert_prompt_text(tab, input_el, command.prompt, command.provider)
-
-                # Wait briefly to let UI register text
-                await sleep_jitter(1.0, 3.0)
 
                 # If user approval is required, we stop here and return success for pasting
                 if command.requiresApproval:
@@ -2260,9 +3978,6 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
                         except Exception:
                             pass
 
-                if prompt_submitted:
-                    await sleep_jitter(0.5, 1.5)
-
                 # Send-only flow: stop after the prompt is submitted.
                 if command.command in ("submit_prompt", "send_prompt_after_approval"):
                     return result(
@@ -2287,14 +4002,29 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
 
                 # ---- STEP 5: Wait until streaming has finished ----
                 if new_response_appeared:
-                    await wait_until_response_finished(
-                        tab, command.provider, timeout=60.0
+                    completed = await wait_until_response_finished(
+                        tab, command.provider, rule=rule, timeout=60.0
+                    )
+                    if not completed:
+                        return result(
+                            ok=False,
+                            provider=command.provider,
+                            status="manual_fallback_required",
+                            reason="response_completion_unconfirmed",
+                            prompt_echo_verified=prompt_echo_verified,
+                        )
+                else:
+                    return result(
+                        ok=False,
+                        provider=command.provider,
+                        status="manual_fallback_required",
+                        reason="new_assistant_response_timeout",
+                        prompt_echo_verified=prompt_echo_verified,
                     )
 
                 # ---- STEP 6: Extract text using direct DOM selectors ----
                 capture_rule = rule.get("capture") or rule.get("copy") or {}
                 await scroll_to_bottom(tab)
-                await sleep_jitter(0.6, 1.4)
                 text, capture_method = await extract_response_text_with_fallback(
                     tab, command.provider, capture_rule, prompt=command.prompt
                 )
@@ -2340,7 +4070,6 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
 
                 capture_rule = rule.get("capture") or rule.get("copy") or {}
                 await scroll_to_bottom(tab)
-                await sleep_jitter(0.6, 1.4)
                 text, capture_method = await extract_response_text_with_fallback(
                     tab, command.provider, capture_rule, prompt=getattr(command, "prompt", None)
                 )
@@ -2392,15 +4121,96 @@ def run_health_sync() -> dict[str, Any]:
     if not chrome_exists:
         reason = "Chrome not found at /Applications/Google Chrome.app"
 
+    try:
+        nodriver_version = importlib.metadata.version("nodriver")
+    except importlib.metadata.PackageNotFoundError:
+        nodriver_version = "unknown"
+    manifest_path = PROVIDER_DIR / "build-manifest.json"
+    try:
+        build_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        build_manifest = None
+    if build_manifest and build_manifest.get("nodriver_version"):
+        nodriver_version = build_manifest["nodriver_version"]
+
     return {
         "ok": ok,
         "worker": "council-automation-worker",
         "python": sys.version.split()[0],
-        "nodriver": "installed",
+        "nodriver": nodriver_version,
         "chrome": chrome_path if chrome_exists else "missing",
         "rules": available_rules,
+        "build_manifest": build_manifest,
         "reason": reason,
     }
+
+
+async def dispatch_ipc_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    cmd = AutomationCommand.from_json(payload)
+    if cmd.command == "health_check":
+        health_info = run_health_sync()
+        return result(
+            ok=health_info["ok"],
+            provider="system",
+            status="worker_ready" if health_info["ok"] else "worker_error",
+            reason=health_info["reason"],
+        )
+    if cmd.command == "set_browser_mode":
+        try:
+            browser_mode = normalize_browser_mode(cmd.browserMode)
+            await get_browser(browser_mode=browser_mode)
+            return result(
+                ok=True,
+                provider="system",
+                status="browser_mode_applied",
+                reason=browser_mode,
+            )
+        except Exception as exc:
+            return result(
+                ok=False,
+                provider="system",
+                status="browser_mode_failed",
+                reason=str(exc),
+                error=str(exc),
+            )
+    if NODRIVER_IMPORT_ERROR:
+        return result(
+            ok=False,
+            provider=cmd.provider or "unknown",
+            status="manual_fallback_required",
+            reason=f"nodriver_import_missing: {NODRIVER_IMPORT_ERROR}",
+        )
+    return await run_automation_flow(cmd)
+
+
+def serve_ndjson(
+    input_stream: TextIO,
+    output_stream: TextIO,
+    dispatcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] = dispatch_ipc_payload,
+) -> int:
+    """Serve newline-delimited JSON commands for the lifetime of the process."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        for line in input_stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+                response = loop.run_until_complete(dispatcher(payload))
+            except Exception as exc:
+                response = result(
+                    ok=False,
+                    provider="unknown",
+                    status="manual_fallback_required",
+                    reason=str(exc),
+                )
+            output_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
+            output_stream.flush()
+    finally:
+        loop.close()
+    return 0
 
 
 def main() -> int:
@@ -2437,49 +4247,16 @@ def main() -> int:
             sys.stdout.flush()
             return 0 if res["ok"] else 1
     else:
-        # Standard stdin command IPC loop for Swift AutomationBridge
         try:
-            if NODRIVER_IMPORT_ERROR:
-                response = result(
-                    ok=False,
-                    provider="unknown",
-                    status="manual_fallback_required",
-                    reason=f"nodriver_import_missing: {NODRIVER_IMPORT_ERROR}",
-                )
-                sys.stdout.write(json.dumps(response, ensure_ascii=False))
-                sys.stdout.flush()
-                return 1
-
-            stdin_data = sys.stdin.read().strip()
-            if not stdin_data:
-                payload = {}
-            else:
-                payload = json.loads(stdin_data)
-
-            cmd = AutomationCommand.from_json(payload)
-            if cmd.command == "health_check":
-                health_info = run_health_sync()
-                # Return compatible result format
-                response = result(
-                    ok=health_info["ok"],
-                    provider="system",
-                    status="worker_ready" if health_info["ok"] else "worker_error",
-                    reason=health_info["reason"],
-                )
-            else:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                response = loop.run_until_complete(run_automation_flow(cmd))
-        except Exception as exc:
-            response = result(
-                ok=False,
-                provider="unknown",
-                status="manual_fallback_required",
-                reason=str(exc),
-            )
-        sys.stdout.write(json.dumps(response, ensure_ascii=False))
-        sys.stdout.flush()
-        return 0
+            lifetime_lock_fd = acquire_worker_lifetime_lock()
+        except RuntimeError as exc:
+            log(str(exc))
+            return 73
+        try:
+            return serve_ndjson(sys.stdin, sys.stdout)
+        finally:
+            fcntl.flock(lifetime_lock_fd, fcntl.LOCK_UN)
+            os.close(lifetime_lock_fd)
 
     return 0
 

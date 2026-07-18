@@ -5,7 +5,7 @@
   "basis": "complete-pages.zip static DOM audit",
   "lastVerifiedStatic": "2026-06-30",
   "mode": "assist_not_unattended",
-  "dismiss_js": "let dialogs = document.querySelectorAll('div[role=\"dialog\"], .ant-modal, .el-dialog, .modal, div.dialog-container'); if (dialogs.length) { let btns = dialogs[0].querySelectorAll('button'); if (btns.length > 0) btns[0].click(); }",
+  "dismiss_js": "(() => { const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; }; const dialogs = Array.from(document.querySelectorAll('div[role=\"dialog\"], .ant-modal, .el-dialog, .modal, div.dialog-container')).filter(visible); for (const dialog of dialogs) { if (/sign in|log in|verify|captcha|security check/i.test(dialog.innerText || '')) continue; const button = Array.from(dialog.querySelectorAll('button, [role=\"button\"]')).filter(visible).find(el => /^(close|dismiss|not now|maybe later|no thanks|got it)$/i.test((el.getAttribute('aria-label') || el.innerText || '').trim())); if (button) button.click(); } const title = Array.from(document.querySelectorAll('div')).find(el => el.children.length === 0 && el.textContent.trim() === 'New product launched' && visible(el)); const card = title?.parentElement?.parentElement?.parentElement; const close = card?.querySelector(':scope > button'); if (close && visible(close)) close.click(); })()",
   "input": {
     "confidence": "green",
     "selectors": [
@@ -44,7 +44,7 @@
     },
     {
       "name": "subscription/new product overlay",
-      "action": "pause_or_manual_fallback"
+      "action": "dismiss_close_button"
     }
   ],
   "fallback": {
