@@ -77,7 +77,12 @@ struct CouncilSession: Identifiable, Codable, Hashable {
     var createdAt: Date
     var updatedAt: Date
 
-    static func new(title: String = CouncilSession.defaultTitle, providers: [Provider.ID] = ["chatgpt", "gemini", "grok", "claude", "kimi", "deepseek", "zai"]) -> CouncilSession {
+    static func new(
+        title: String = CouncilSession.defaultTitle,
+        providers: [Provider.ID] = ProviderRegistry.all
+            .filter(\.enabled)
+            .map(\.id)
+    ) -> CouncilSession {
         let now = Date()
         return CouncilSession(
             id: UUID(),

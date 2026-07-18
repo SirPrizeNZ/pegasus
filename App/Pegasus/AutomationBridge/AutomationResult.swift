@@ -25,4 +25,10 @@ struct AutomationProgressEvent: Codable, Hashable {
     var provider: String
     var kind: String
     var timestamp: Double
+    var text: String?
+    var captureMethod: String?
+    var newTurnVerified: Bool?
+    var status: String?
+    var reason: String?
+    var error: String?
 }

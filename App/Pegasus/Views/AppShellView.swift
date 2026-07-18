@@ -746,7 +746,7 @@ private struct ConversationFeedView: View {
                     MarkdownResponseText(text: text, isActive: isActive, isSelected: isSelected)
                         .animation(.easeInOut(duration: 0.2), value: isSelected)
                 } else if status == .loading {
-                    Text("Thinking...")
+                    Text(errorMessage ?? "Thinking...")
                         .font(.system(size: 13).italic())
                         .foregroundStyle(isSelected ? Colours.primaryText : Colours.mutedText)
                 } else if status == .error {
@@ -1158,7 +1158,8 @@ private struct PromptInputView: View {
                 requiresApproval: false,
                 providers: selectedList,
                 sessionId: nodeId.uuidString,
-                promptNodeId: nodeId.uuidString
+                promptNodeId: nodeId.uuidString,
+                browserMode: AutomationBrowserMode.selected
             )
             
             let sessionResult = await AutomationBridge().sendSession(command)
@@ -1243,8 +1244,48 @@ private struct PromptInputView: View {
         let currentStatus = session.promptNodes[nodeIndex].responses[responseIndex].status
         guard currentStatus != .success, currentStatus != .error else { return }
 
+        if event.kind == "provider_failed" {
+            session.promptNodes[nodeIndex].responses[responseIndex].status = .error
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage =
+                event.error ?? event.reason ?? "Provider preflight failed."
+            return
+        }
+
+        if event.kind == "response_captured",
+           let text = event.text,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           event.newTurnVerified == true {
+            session.promptNodes[nodeIndex].responses[responseIndex].text = text
+            session.promptNodes[nodeIndex].responses[responseIndex].status = .success
+            session.promptNodes[nodeIndex].responses[responseIndex].capturedAt = Date()
+            session.promptNodes[nodeIndex].responses[responseIndex].captureMethod = .nativeCopyButton
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = nil
+            activeResponseID = session.promptNodes[nodeIndex].responses[responseIndex].id
+            return
+        }
+
         session.promptNodes[nodeIndex].responses[responseIndex].status = .loading
-        session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = nil
+        let providerName = ProviderRegistry.provider(id: event.provider)?.displayName ?? event.provider.capitalized
+        switch event.kind {
+        case "tab_opened":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Opening \(providerName)..."
+        case "popup_dismissed":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Cleared a page pop-up..."
+        case "prompt_injected":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Prompt ready..."
+        case "prompt_sent":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Prompt sent — waiting for response..."
+        case "response_detected":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Response started..."
+        case "waiting_for_completion":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Waiting for the final answer..."
+        case "completion_confirmed":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Final answer detected..."
+        case "capturing_response":
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Copying the final answer..."
+        default:
+            session.promptNodes[nodeIndex].responses[responseIndex].errorMessage = "Working..."
+        }
         activeResponseID = session.promptNodes[nodeIndex].responses[responseIndex].id
     }
 }
@@ -1847,15 +1888,16 @@ private struct FlowCanvasView: View {
         
         Task {
             let finalPrompt = PromptComposer.composePrompt(for: node, in: session)
-            let selectedList = node.responses.map { $0.providerID }
+            let targetProvider = node.responses[rIdx].providerID
             let command = AutomationCommand(
                 command: .continuePromptSession,
-                provider: "",
+                provider: targetProvider,
                 prompt: finalPrompt,
                 requiresApproval: false,
-                providers: selectedList,
-                sessionId: nodeId.uuidString,
-                promptNodeId: nodeId.uuidString
+                providers: [targetProvider],
+                sessionId: UUID().uuidString,
+                promptNodeId: nodeId.uuidString,
+                browserMode: AutomationBrowserMode.selected
             )
             let sessionResult = await AutomationBridge().sendSession(command)
             

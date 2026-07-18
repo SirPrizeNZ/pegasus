@@ -34,6 +34,7 @@ Prompt
 ├── Claude answer
 ├── Gemini answer
 ├── DeepSeek answer
+├── Qwen answer
 └── Follow-up prompt built from selected answers
 ```
 
@@ -48,7 +49,7 @@ That is the point, and also the trade-off: it can reach tools that may not share
 Pegasus is available as a macOS `.dmg` through GitHub Releases.
 
 <p>
-  <a href="https://github.com/SirPrizeNZ/pegasus/releases/download/v1.0/Pegasus-v1.0.dmg"><strong>Download Pegasus v1.0 (.dmg)</strong></a>
+  <a href="https://github.com/SirPrizeNZ/pegasus/releases/download/v1.1/Pegasus-v1.1.dmg"><strong>Download Pegasus v1.1 (.dmg)</strong></a>
 </p>
 
 Or view the [latest release page](https://github.com/SirPrizeNZ/pegasus/releases/latest).
@@ -139,7 +140,7 @@ This is useful for:
 
 ## Provider targets
 
-Pegasus currently includes provider rule files for:
+Pegasus v1.1 currently includes provider rule files for:
 
 - ChatGPT
 - Claude
@@ -148,6 +149,7 @@ Pegasus currently includes provider rule files for:
 - DeepSeek
 - Kimi
 - Z.ai
+- Qwen
 
 Provider support is experimental. These services change their interfaces often, so automation selectors and capture rules can break without warning.
 

@@ -1,0 +1,55 @@
+{
+  "provider": "qwen",
+  "source_file": "chat.qwen.ai",
+  "version": 3,
+  "basis": "live Qwen Studio DOM verification",
+  "lastVerifiedStatic": "2026-07-18",
+  "mode": "assist_not_unattended",
+  "input": {
+    "confidence": "green",
+    "selectors": [
+      "textarea.message-input-textarea",
+      "textarea[placeholder*=\"Qwen\"]",
+      "textarea",
+      "div[contenteditable=\"true\"]"
+    ],
+    "notes": "Common textarea and contenteditable selectors."
+  },
+  "send": {
+    "confidence": "green",
+    "selectors": [
+      "button.send-button[aria-label=\"Send\"]",
+      "button[aria-label*=\"发送\"]",
+      "button[type=\"submit\"]"
+    ],
+    "fallback": "Press Enter/Return after focusing composer."
+  },
+  "capture": {
+    "confidence": "green",
+    "copy_indicates_completion": true,
+    "selectors": [
+      ".qwen-chat-message-assistant .response-message-footer [aria-label=\"Copy\"]",
+      ".qwen-chat-message-assistant button.copy-response-button",
+      "button[aria-label*=\"复制\"]",
+      "[aria-label*=\"复制\"]"
+    ],
+    "extract_text_js": "(() => { const assistants = Array.from(document.querySelectorAll('.qwen-chat-message-assistant')); const last = assistants.at(-1); const content = last?.querySelector('.response-message-content'); return content ? content.innerText.trim() : ''; })()",
+    "strategy": "Extract the final response-message-content from the last Qwen assistant turn; use its scoped Copy action only as fallback.",
+    "container": ".qwen-chat-message-assistant",
+    "static_evidence": "Live Qwen Studio verification on 2026-07-18 found qwen-chat-message-assistant, response-message-content, and a response-footer Copy action."
+  },
+  "interruptions": [
+    {
+      "name": "cookie/privacy centre",
+      "action": "pause_or_manual_fallback"
+    },
+    {
+      "name": "rate limit",
+      "action": "pause_or_manual_fallback"
+    }
+  ],
+  "fallback": {
+    "always_available": true,
+    "manual": "User copies latest answer manually and pastes into Pegasus response slot."
+  }
+}

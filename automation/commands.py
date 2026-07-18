@@ -13,6 +13,7 @@ class AutomationCommand:
     providers: list[str] | None = None
     sessionId: str | None = None
     promptNodeId: str | None = None
+    browserMode: str | None = None
 
     @classmethod
     def from_json(cls, payload: dict[str, Any]) -> "AutomationCommand":
@@ -24,6 +25,7 @@ class AutomationCommand:
             providers=payload.get("providers"),
             sessionId=payload.get("sessionId"),
             promptNodeId=payload.get("promptNodeId"),
+            browserMode=payload.get("browserMode"),
         )
 
 
@@ -57,4 +59,3 @@ def result(
     if error is not None:
         payload["error"] = error
     return payload
-

@@ -7,7 +7,85 @@ struct PegasusApp: App {
 
     var body: some Scene {
         Settings {
-            EmptyView()
+            BrowserModeSettingsView()
+        }
+    }
+}
+
+private struct BrowserModeSettingsView: View {
+    @AppStorage(AutomationBrowserMode.defaultsKey)
+    private var browserMode = AutomationBrowserMode.visibleDiagnostic.rawValue
+    @State private var applyStatus: String?
+
+    var body: some View {
+        Form {
+            Picker("Browser mode", selection: $browserMode) {
+                ForEach(AutomationBrowserMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode.rawValue)
+                }
+            }
+            .pickerStyle(.radioGroup)
+
+            Text(modeDescription)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: 420, alignment: .leading)
+
+            Button("Apply browser mode now") {
+                applyBrowserMode()
+            }
+
+            if let applyStatus {
+                Text(applyStatus)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(24)
+        .frame(width: 480)
+    }
+
+    private var selectedMode: AutomationBrowserMode {
+        if browserMode == "HEADLESS_NORMAL" {
+            return .headlessExperimental
+        }
+        return AutomationBrowserMode(rawValue: browserMode) ?? .visibleDiagnostic
+    }
+
+    private var modeDescription: String {
+        switch selectedMode {
+        case .visibleDiagnostic:
+            return "Shows the dedicated signed-in Chrome profile for login repair, fixture capture, and debugging."
+        case .hiddenHeaded:
+            return "Runs normal headed Chrome and keeps only the dedicated Pegasus window off-screen. This is experimental because macOS retains a small recoverable window edge."
+        case .cdpHiddenExperimental:
+            return "Runs normal headed Chrome with protocol-hidden provider targets and no browser window. Experimental targets end if the worker connection is lost."
+        case .headlessExperimental:
+            return "Uses Chrome Headless mode. Retained only for providers proven compatible; no security challenge is bypassed."
+        }
+    }
+
+    private func applyBrowserMode() {
+        applyStatus = "Applying..."
+        let mode = selectedMode
+        Task {
+            let result = await AutomationBridge().send(
+                AutomationCommand(
+                    command: .setBrowserMode,
+                    provider: "",
+                    prompt: nil,
+                    requiresApproval: false,
+                    providers: [],
+                    sessionId: nil,
+                    promptNodeId: nil,
+                    browserMode: mode
+                )
+            )
+            await MainActor.run {
+                applyStatus = result.ok
+                    ? "\(mode.displayName) is active."
+                    : (result.error ?? result.reason ?? "Could not apply browser mode.")
+            }
         }
     }
 }
