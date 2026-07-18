@@ -31,8 +31,11 @@ It then captures the responses, shows them in a focused reader, and maps the pro
 ```text
 Prompt
 ├── ChatGPT answer
-├── Claude answer
+├── Grok answer
 ├── Gemini answer
+├── Claude answer
+├── Z.ai answer
+├── Kimi answer
 ├── DeepSeek answer
 ├── Qwen answer
 └── Follow-up prompt built from selected answers
