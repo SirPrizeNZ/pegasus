@@ -52,7 +52,7 @@ That is the point, and also the trade-off: it can reach tools that may not share
 Pegasus is available as a macOS `.dmg` through GitHub Releases.
 
 <p>
-  <a href="https://github.com/SirPrizeNZ/pegasus/releases/download/v1.1/Pegasus-v1.1.dmg"><strong>Download Pegasus v1.1 (.dmg)</strong></a>
+  <a href="https://github.com/SirPrizeNZ/pegasus/releases/download/v1.2/Pegasus-v1.2.dmg"><strong>Download Pegasus v1.2 (.dmg)</strong></a>
 </p>
 
 Or view the [latest release page](https://github.com/SirPrizeNZ/pegasus/releases/latest).
@@ -120,7 +120,8 @@ Pegasus currently supports a supervised workflow for:
 
 - selecting multiple AI providers
 - sending one prompt to all selected providers
-- waiting for responses to finish
+- capturing each provider response as soon as it finishes
+- opening each provider in its own browser tab
 - detecting whether a provider succeeded, failed, or stalled
 - extracting the latest assistant response
 - showing outputs in a native macOS reader
@@ -143,7 +144,7 @@ This is useful for:
 
 ## Provider targets
 
-Pegasus v1.1 currently includes provider rule files for:
+Pegasus v1.2 currently includes provider rule files for:
 
 - ChatGPT
 - Claude
@@ -228,7 +229,7 @@ bash scripts/build_and_package.sh
 The local release build is created at:
 
 ```text
-build/release/Pegasus.dmg
+build/release/Pegasus-v1.2.dmg
 ```
 
 The build script may also install the app into:

@@ -30,6 +30,7 @@
     "selectors": [
       ".qwen-chat-message-assistant .response-message-footer [aria-label=\"Copy\"]",
       ".qwen-chat-message-assistant button.copy-response-button",
+      "button[aria-label=\"Copy\"]",
       "button[aria-label*=\"复制\"]",
       "[aria-label*=\"复制\"]"
     ],
