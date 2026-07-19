@@ -246,7 +246,7 @@ struct AutomationBridge {
             let resultData = try await PersistentAutomationWorker.shared.request(
                 commandData,
                 workerURL: workerURL,
-                timeout: 300
+                timeout: 900
             )
             return try JSONDecoder().decode(AutomationSessionResult.self, from: resultData)
         } catch {

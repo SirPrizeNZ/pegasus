@@ -1171,6 +1171,10 @@ private struct PromptInputView: View {
                 for rIdx in 0..<self.session.promptNodes[currentNIdx].responses.count {
                     let res = self.session.promptNodes[currentNIdx].responses[rIdx]
                     let providerID = res.providerID
+
+                    if res.status == .success {
+                        continue
+                    }
                     
                     if let providerRes = sessionResult.providers[providerID] {
                         let isSuccess = providerRes.ok && 
@@ -1340,7 +1344,10 @@ private struct MarkdownResponseText: View {
     }
 
     private func markdownText(_ raw: String) -> AttributedString {
-        (try? AttributedString(markdown: raw)) ?? AttributedString(raw)
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        return (try? AttributedString(markdown: raw, options: options)) ?? AttributedString(raw)
     }
 
     private func isTable(_ raw: String) -> Bool {

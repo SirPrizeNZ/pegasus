@@ -6,7 +6,7 @@ BUILD_DIR="$ROOT_DIR/build/release"
 APP_NAME="Pegasus"
 EXECUTABLE_NAME="Pegasus"
 BUNDLE_ID="com.local.Pegasus"
-RELEASE_VERSION="1.1"
+RELEASE_VERSION="1.2"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
 DMG_ROOT="$BUILD_DIR/dmg-root"
 DMG_PATH="$BUILD_DIR/Pegasus-v$RELEASE_VERSION.dmg"
@@ -47,7 +47,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>$RELEASE_VERSION</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>

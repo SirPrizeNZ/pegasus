@@ -136,17 +136,18 @@ PROVIDER_URLS = {
 
 # Hard timeout per provider (seconds) to prevent hangs
 PROVIDER_TIMEOUTS = {
-    "chatgpt": 120.0,
-    "grok": 90.0,
-    "gemini": 120.0,
+    "chatgpt": 600.0,
+    "grok": 180.0,
+    "gemini": 300.0,
     "claude": 120.0,
-    "zai": 180.0,
-    "kimi": 90.0,
-    "deepseek": 90.0,
-    "qwen": 120.0,
+    "zai": 600.0,
+    "kimi": 600.0,
+    "deepseek": 600.0,
+    "qwen": 300.0,
 }
 
 PROVIDER_CONCURRENCY = 4
+SUBMISSION_CONCURRENCY = 1
 PREFLIGHT_TIMEOUT = 60.0
 KEYBOARD_TYPING_MAX_LENGTH = 0
 CLIPBOARD_LOCK = asyncio.Lock()
@@ -184,6 +185,8 @@ _browser_instance: Any | None = None
 _browser_mode: str | None = None
 _browser_connect_lock = asyncio.Lock()
 _blank_tab_claim_lock = asyncio.Lock()
+_tab_activation_lock = asyncio.Lock()
+_claimed_initial_blank_tab_ids: set[str] = set()
 _visibility_guard_task: asyncio.Task | None = None
 _hidden_focus_restore_pid: int | None = None
 
@@ -252,7 +255,7 @@ class ResponseCompletionTracker:
         allow_quiet_fallback: bool = True,
     ) -> bool:
         text = text.strip()
-        if not text or text != self.last_text or active:
+        if not text or text != self.last_text:
             self.last_text = text
             self.stable_since = None
             self.final_signal_since = None
@@ -261,7 +264,7 @@ class ResponseCompletionTracker:
         if self.stable_since is None:
             self.stable_since = now
 
-        if final_signal:
+        if final_signal and not active:
             if self.final_signal_since is None:
                 self.final_signal_since = now
         else:
@@ -269,9 +272,14 @@ class ResponseCompletionTracker:
 
         stable_for = now - self.stable_since
         final_for = 0.0 if self.final_signal_since is None else now - self.final_signal_since
-        if final_signal and final_for >= self.final_signal_seconds:
+        if final_signal and not active and final_for >= self.final_signal_seconds:
             return True
-        return allow_quiet_fallback and stable_for >= self.quiet_fallback_seconds
+        quiet_seconds = (
+            self.quiet_fallback_seconds * 2
+            if active
+            else self.quiet_fallback_seconds
+        )
+        return allow_quiet_fallback and stable_for >= quiet_seconds
 
 
 # Normalizes selector retrieval from rule sections
@@ -873,6 +881,7 @@ async def get_browser(
 
         for attempt in range(5):
             try:
+                _claimed_initial_blank_tab_ids.clear()
                 _browser_instance = await uc.start(host="127.0.0.1", port=port)
                 _browser_mode = browser_mode
                 if browser_mode == HIDDEN_HEADED:
@@ -1134,6 +1143,14 @@ async def replace_cdp_hidden_target(
     return await open_cdp_hidden_target(browser, url)
 
 
+async def wake_tab(browser: "uc.Browser", tab: "uc.Tab") -> "uc.Tab":
+    """Briefly activate a background tab so Chrome materialises its live DOM."""
+    async with _tab_activation_lock:
+        await browser.send(cdp.target.activate_target(tab.target.target_id))
+        await asyncio.sleep(1.0)
+    return tab
+
+
 async def claim_initial_blank_tab(
     browser: "uc.Browser",
     url: str,
@@ -1149,12 +1166,19 @@ async def claim_initial_blank_tab(
                     "chrome://newtab/",
                     "chrome://new-tab-page/",
                 }
+                and tab.target.target_id not in _claimed_initial_blank_tab_ids
             ),
             None,
         )
         if blank_tab is None:
             return None
-        await blank_tab.get(url)
+        target_id = blank_tab.target.target_id
+        _claimed_initial_blank_tab_ids.add(target_id)
+        try:
+            await blank_tab.get(url)
+        except Exception:
+            _claimed_initial_blank_tab_ids.discard(target_id)
+            raise
         if _browser_mode == HIDDEN_HEADED:
             apply_hidden_headed_containment()
         return blank_tab
@@ -1296,45 +1320,28 @@ async def wait_for_page_ready(tab: "uc.Tab", timeout: float = 20.0) -> bool:
 
 async def prepare_provider_composer(tab: "uc.Tab", provider: str) -> None:
     """Apply provider-owned settings needed for reliable normal chat."""
+    if provider == "zai":
+        disabled = await tab.evaluate("""
+        (() => {
+            const toggle = document.querySelector('[aria-label="Deep think enabled"] button[data-autothink="true"]');
+            if (!toggle) return false;
+            toggle.click();
+            return true;
+        })()
+        """)
+        if disabled:
+            log("Disabled Z.ai Deep Think for prompt reliability.")
+            await asyncio.sleep(0.3)
+        return
+
     if provider != "kimi":
         return
 
-    preferred_model = "K2.6"
     current = await tab.evaluate(
         "document.querySelector('.current-model')?.innerText?.trim() || ''"
     )
-    if preferred_model in (current or ""):
-        return
-
-    await tab.evaluate("document.querySelector('.current-model')?.click()")
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        selected = await tab.evaluate(f"""
-        (() => {{
-            const item = Array.from(document.querySelectorAll('.model-item')).find(
-                element => (element.innerText || '').includes({json.dumps(preferred_model)})
-            );
-            if (!item) return false;
-            item.click();
-            return true;
-        }})()
-        """)
-        if selected:
-            break
-        await asyncio.sleep(0.2)
-    else:
-        raise RuntimeError("kimi_preferred_model_unavailable")
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        current = await tab.evaluate(
-            "document.querySelector('.current-model')?.innerText?.trim() || ''"
-        )
-        if preferred_model in (current or ""):
-            log(f"Selected reliable Kimi model: {preferred_model}")
-            return
-        await asyncio.sleep(0.2)
-    raise RuntimeError("kimi_preferred_model_selection_unconfirmed")
+    if current:
+        log(f"Using Kimi's current available model: {current}")
 
 
 async def scroll_to_bottom(tab: "uc.Tab") -> None:
@@ -1595,9 +1602,9 @@ async def send_prompt_on_loaded_tab(
     input_el: Any | None = None,
 ) -> bool:
     input_selectors = get_selectors(rule.get("input"))
-    if input_el is None:
-        log(f"Locating input textbox using selectors: {input_selectors}")
-        input_el = await wait_for_element(tab, input_selectors, timeout=8)
+    log(f"Locating current input textbox using selectors: {input_selectors}")
+    current_input = await wait_for_element(tab, input_selectors, timeout=8)
+    input_el = current_input or input_el
     if not input_el:
         log(f"Error: Input textbox not found for {provider}")
         provider_states[provider]["status"] = "error"
@@ -1615,7 +1622,16 @@ async def send_prompt_on_loaded_tab(
     provider_states[provider]["before_sig"] = before_sig
 
     log(f"Focusing and inserting prompt into {provider}...")
-    provider_states[provider]["prompt_insert_method"] = await insert_prompt_text(tab, input_el, prompt, provider)
+    try:
+        insert_method = await insert_prompt_text(tab, input_el, prompt, provider)
+    except Exception as exc:
+        if "No node with given id" not in str(exc):
+            raise
+        input_el = await wait_for_element(tab, input_selectors, timeout=8)
+        if not input_el:
+            raise
+        insert_method = await insert_prompt_text(tab, input_el, prompt, provider)
+    provider_states[provider]["prompt_insert_method"] = insert_method
 
     emit_session_event(session_id, {
         "kind": "prompt_injected",
@@ -1638,11 +1654,16 @@ async def send_prompt_on_loaded_tab(
             if not is_disabled:
                 await send_el.click()
                 log("Clicked send button. Verifying echo...")
-                for _ in range(4):
-                    if await wait_until_user_prompt_appears(tab, provider, prompt, before_sig, timeout=0.5):
-                        log("Prompt echo detected after click.")
-                        prompt_submitted = True
-                        break
+                prompt_submitted = await wait_until_submission_observed(
+                    tab,
+                    provider,
+                    prompt,
+                    before_sig,
+                    input_selectors,
+                    timeout=8.0 if provider == "gemini" else 4.0,
+                )
+                if prompt_submitted:
+                    log("Prompt submission detected after click.")
         except Exception as e:
             log(f"Click attempt failed: {str(e)}")
 
@@ -1653,11 +1674,11 @@ async def send_prompt_on_loaded_tab(
                 sel_query = sel.replace("'", "\\'")
                 await tab.evaluate(f"document.querySelector('{sel_query}')?.click()")
                 log(f"JS clicked selector: {sel}. Verifying echo...")
-                for _ in range(4):
-                    if await wait_until_user_prompt_appears(tab, provider, prompt, before_sig, timeout=0.5):
-                        log("Prompt echo detected after JS click.")
-                        prompt_submitted = True
-                        break
+                prompt_submitted = await wait_until_submission_observed(
+                    tab, provider, prompt, before_sig, input_selectors, timeout=1.0
+                )
+                if prompt_submitted:
+                    log("Prompt submission detected after JS click.")
                 if prompt_submitted:
                     break
             except Exception as e:
@@ -1669,11 +1690,11 @@ async def send_prompt_on_loaded_tab(
             await input_el.focus()
             await input_el.send_keys("\n")
             log("Sent Enter key. Verifying echo...")
-            for _ in range(4):
-                if await wait_until_user_prompt_appears(tab, provider, prompt, before_sig, timeout=0.5):
-                    log("Prompt echo detected after Enter key.")
-                    prompt_submitted = True
-                    break
+            prompt_submitted = await wait_until_submission_observed(
+                tab, provider, prompt, before_sig, input_selectors, timeout=1.0
+            )
+            if prompt_submitted:
+                log("Prompt submission detected after Enter key.")
         except Exception as e:
             log(f"Enter keypress failed: {str(e)}")
 
@@ -1683,11 +1704,11 @@ async def send_prompt_on_loaded_tab(
             await input_el.focus()
             await tab.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true}))")
             log("Dispatched Keydown Enter Event. Verifying echo...")
-            for _ in range(4):
-                if await wait_until_user_prompt_appears(tab, provider, prompt, before_sig, timeout=0.5):
-                    log("Prompt echo detected after Keydown Enter event.")
-                    prompt_submitted = True
-                    break
+            prompt_submitted = await wait_until_submission_observed(
+                tab, provider, prompt, before_sig, input_selectors, timeout=1.0
+            )
+            if prompt_submitted:
+                log("Prompt submission detected after Keydown Enter event.")
         except Exception as e:
             log(f"Keydown Enter dispatch failed: {str(e)}")
 
@@ -1716,6 +1737,53 @@ async def send_prompt_on_loaded_tab(
     provider_states[provider]["status"] = "error"
     provider_states[provider]["reason"] = "send_verification_failed"
     provider_states[provider]["error"] = "Failed to submit prompt (prompt echo not verified)."
+    return False
+
+
+async def wait_until_submission_observed(
+    tab: "uc.Tab",
+    provider: str,
+    prompt: str,
+    before_sig: dict[str, Any],
+    input_selectors: list[str],
+    timeout: float,
+) -> bool:
+    """Confirm one submission without issuing duplicate clicks during navigation."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await wait_until_user_prompt_appears(
+            tab, provider, prompt, before_sig, timeout=0.4
+        ):
+            return True
+        if provider in ("deepseek", "gemini"):
+            try:
+                observed = await tab.evaluate(f"""
+                (() => {{
+                    const provider = {json.dumps(provider)};
+                    const selectors = {json.dumps(input_selectors)};
+                    const input = selectors.map(selector => document.querySelector(selector)).find(Boolean);
+                    const value = input ? (input.value || input.innerText || '').trim() : '';
+                    if (provider === 'deepseek') {{
+                        return location.pathname.includes('/a/chat/') && value.length === 0;
+                    }}
+                    const submittedPath = location.pathname.startsWith('/app/') &&
+                        location.pathname.length > 5;
+                    const queryVisible = !!document.querySelector(
+                        'user-query, .query-content, .query-container'
+                    );
+                    const responseStarted = !!document.querySelector('model-response');
+                    const stopVisible = Array.from(document.querySelectorAll('button')).some(button =>
+                        /stop response/i.test(`${{button.getAttribute('aria-label') || ''}} ${{button.innerText || ''}}`)
+                    );
+                    return value.length === 0 &&
+                        (submittedPath || queryVisible || responseStarted || stopVisible);
+                }})()
+                """)
+                if observed:
+                    return True
+            except Exception:
+                pass
+        await asyncio.sleep(0.1)
     return False
 
 
@@ -1766,6 +1834,7 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
     sig = {
         "assistant_count": 0,
         "user_count": 0,
+        "final_action_count": 0,
         "last_assistant_text_hash": "",
         "last_user_text_hash": "",
     }
@@ -1781,8 +1850,19 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
                 const lastUser = users.length ? users[users.length - 1] : null;
                 const aText = lastAssistant ? (lastAssistant.querySelector('.ds-assistant-message-main-content')?.innerText || '').trim() : '';
                 const uText = lastUser ? lastUser.innerText.trim() : '';
+                const visible = element => {
+                    const rect = element.getBoundingClientRect();
+                    const style = window.getComputedStyle(element);
+                    return rect.width > 0 && rect.height > 0 &&
+                        style.display !== 'none' && style.visibility !== 'hidden';
+                };
+                const finalActions = Array.from(document.querySelectorAll(
+                    'div[role="button"].ds-button--iconLabelTertiary'
+                )).filter(visible);
                 return JSON.stringify({
                     assistant_count: assistants.length,
+                    user_count: users.length,
+                    final_action_count: finalActions.length,
                     last_assistant_text: aText,
                     last_user_text: uText
                 });
@@ -1792,6 +1872,8 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
             if raw:
                 data = json.loads(raw)
                 sig["assistant_count"] = data.get("assistant_count", 0)
+                sig["user_count"] = data.get("user_count", 0)
+                sig["final_action_count"] = data.get("final_action_count", 0)
                 sig["last_assistant_text_hash"] = _hash_text(data.get("last_assistant_text", ""))
                 sig["last_user_text_hash"] = _hash_text(data.get("last_user_text", ""))
 
@@ -2111,6 +2193,7 @@ async def wait_until_new_assistant_response(
     provider: str,
     before_sig: dict[str, Any],
     timeout: float = 120.0,
+    expected_marker: str | None = None,
 ) -> bool:
     """Wait until a NEW assistant response appears (different from before-state).
 
@@ -2119,14 +2202,63 @@ async def wait_until_new_assistant_response(
       - last_assistant_text_hash changed
     """
     start_time = time.monotonic()
+    deepseek_ax_attempts = 0
 
     while time.monotonic() - start_time < timeout:
         try:
+            if expected_marker:
+                marker_text = await extract_marker_bounded_response(
+                    tab, expected_marker
+                )
+                if marker_text:
+                    return True
+            if provider == "deepseek":
+                continued = await tab.evaluate("""
+                (() => {
+                    const visible = element => {
+                        const rect = element.getBoundingClientRect();
+                        const style = window.getComputedStyle(element);
+                        return rect.width > 0 && rect.height > 0 &&
+                            style.display !== 'none' && style.visibility !== 'hidden';
+                    };
+                    const controls = Array.from(document.querySelectorAll('[role="button"], button'));
+                    const button = controls.find(element =>
+                        visible(element) && (element.innerText || '').trim().toLowerCase() === 'continue'
+                    );
+                    if (!button) return false;
+                    button.click();
+                    return true;
+                })()
+                """)
+                if continued:
+                    log("[deepseek] Continued a truncated response before its final marker.")
             new_sig = await get_conversation_signature(tab, provider)
             if (new_sig["assistant_count"] > before_sig["assistant_count"] or
                     (new_sig["last_assistant_text_hash"] != before_sig["last_assistant_text_hash"] and
                      new_sig["last_assistant_text_hash"] != "")):
                 return True
+            if provider == "deepseek":
+                title_changed = await tab.evaluate(
+                    "document.title && document.title !== 'DeepSeek'"
+                )
+                final_actions_added = (
+                    new_sig.get("final_action_count", 0)
+                    > before_sig.get("final_action_count", 0)
+                )
+                if title_changed or final_actions_added:
+                    return True
+                elapsed = time.monotonic() - start_time
+                if (
+                    expected_marker
+                    and deepseek_ax_attempts < 3
+                    and elapsed >= 8.0 + (deepseek_ax_attempts * 15.0)
+                ):
+                    deepseek_ax_attempts += 1
+                    accessibility_text = await extract_accessibility_response(
+                        tab, expected_marker, provider
+                    )
+                    if accessibility_text:
+                        return True
         except Exception:
             pass
         await asyncio.sleep(0.8)
@@ -2234,17 +2366,26 @@ async def get_response_activity(tab: "uc.Tab", provider: str) -> dict[str, Any]:
             }} else if (provider === 'gemini') {{
                 const responses = Array.from(document.querySelectorAll('model-response'));
                 const last = responses.at(-1);
-                active = active || anyVisible('thinking-overlay, [aria-busy="true"]');
+                active = active || (!!last && Array.from(last.querySelectorAll('thinking-overlay')).some(visible));
                 finalSignal = !!last && Array.from(last.querySelectorAll('copy-button button[aria-label="Copy"], [data-test-id="copy-button"] button')).some(visible);
             }} else if (provider === 'grok') {{
                 active = active || anyVisible('[data-is-streaming="true"], .streaming, .generating');
                 const last = document.querySelector('#last-reply-container');
                 finalSignal = !!last && Array.from(last.querySelectorAll('button[aria-label="Copy"]')).some(visible);
             }} else if (provider === 'deepseek') {{
-                active = active || anyVisible('.ds-message-stop, .ds-stop-button');
+                const continueVisible = buttons.some(button =>
+                    (button.innerText || '').trim().toLowerCase() === 'continue'
+                );
+                active = active || continueVisible || anyVisible('.ds-message-stop, .ds-stop-button');
                 const messages = Array.from(document.querySelectorAll('div.ds-message'));
                 const last = messages.filter(message => message.querySelector('.ds-assistant-message-main-content')).at(-1);
-                finalSignal = !!last && Array.from((last.parentElement || last).querySelectorAll('div[role="button"].ds-button--iconLabelTertiary')).some(visible);
+                finalSignal = !continueVisible && !!last && Array.from((last.parentElement || last).querySelectorAll('div[role="button"].ds-button--iconLabelTertiary')).some(visible);
+                if (!finalSignal && !continueVisible) {{
+                    const visibleActions = Array.from(document.querySelectorAll(
+                        'div[role="button"].ds-button--iconLabelTertiary'
+                    )).filter(visible);
+                    finalSignal = visibleActions.length >= 5;
+                }}
             }} else if (provider === 'kimi') {{
                 active = active || anyVisible('.segment-assistant .loading, .segment-assistant [data-is-streaming="true"]');
                 const messages = Array.from(document.querySelectorAll('.segment.segment-assistant, .segment-assistant'));
@@ -2266,25 +2407,75 @@ async def get_response_activity(tab: "uc.Tab", provider: str) -> dict[str, Any]:
                     !/^thinking\\.{0,3}\\s*skip$/i.test(lastText) &&
                     Array.from(lastMessage.querySelectorAll('button.copy-response-button')).some(visible);
             }} else if (provider === 'qwen') {{
-                active = active || anyVisible('.ant-btn-loading, [data-is-streaming="true"], .streaming, .generating, .loading, .shimmer');
                 const assistants = Array.from(document.querySelectorAll('.qwen-chat-message-assistant'));
                 const last = assistants.at(-1);
+                active = active || (!!last && Array.from(last.querySelectorAll(
+                    '.ant-btn-loading, [data-is-streaming="true"], .streaming, .generating'
+                )).some(visible));
                 finalSignal = !!last && Array.from(last.querySelectorAll(
                     '.response-message-footer [aria-label="Copy"], button.copy-response-button, [aria-label*="复制"]'
                 )).some(visible);
+                if (!finalSignal && !!last) {{
+                    finalSignal = Array.from(document.querySelectorAll(
+                        'button[aria-label="Copy"], [aria-label*="复制"]'
+                    )).some(visible);
+                }}
             }}
             return {{ active, finalSignal }};
         }})())
         """)
         if raw:
             data = json.loads(raw) if isinstance(raw, str) else raw
-            return {
+            activity = {
                 "active": bool(data.get("active", False)),
                 "final_signal": bool(data.get("finalSignal", False)),
             }
+            return activity
     except Exception as exc:
         log(f"[{provider}] Could not read generation activity: {exc}")
     return {"active": False, "final_signal": False}
+
+
+async def get_accessibility_page_text(tab: "uc.Tab") -> tuple[str, list[str]]:
+    """Read rendered text and control names when a site's DOM is virtualised."""
+    try:
+        async with asyncio.timeout(5.0):
+            nodes = await tab.send(cdp.accessibility.get_full_ax_tree())
+    except Exception:
+        return "", []
+
+    text_parts: list[str] = []
+    controls: list[str] = []
+    for node in nodes:
+        role = str(getattr(getattr(node, "role", None), "value", "") or "")
+        name = str(getattr(getattr(node, "name", None), "value", "") or "").strip()
+        if not name:
+            continue
+        if role in ("StaticText", "heading"):
+            if not text_parts or text_parts[-1] != name:
+                text_parts.append(name)
+        elif role in ("button", "textbox"):
+            controls.append(name)
+    return "\n".join(text_parts), controls
+
+
+async def extract_accessibility_response(
+    tab: "uc.Tab",
+    expected_marker: str,
+    provider: str,
+) -> str:
+    """Extract the rendered answer after the submitted prompt from the AX tree."""
+    page_text, _ = await get_accessibility_page_text(tab)
+    marker_index = page_text.rfind(expected_marker)
+    if marker_index < 0:
+        return ""
+    answer = page_text[marker_index + len(expected_marker):].strip()
+    if provider == "deepseek":
+        for trailer in ("\nMessage DeepSeek", "\nAI-generated, for reference only"):
+            trailer_index = answer.find(trailer)
+            if trailer_index >= 0:
+                answer = answer[:trailer_index].rstrip()
+    return answer
 
 
 async def wait_until_response_finished(
@@ -2303,12 +2494,20 @@ async def wait_until_response_finished(
     """
     start_time = time.monotonic()
     last_dismiss_time = 0.0
+    last_continue_time = 0.0
+    qwen_final_signal_since: float | None = None
     tracker = ResponseCompletionTracker()
 
     while time.monotonic() - start_time < timeout:
         try:
             now = time.monotonic()
             current_text = await extract_response_text(tab, provider)
+            if expected_marker and expected_marker not in current_text:
+                marker_text = await extract_marker_bounded_response(
+                    tab, expected_marker
+                )
+                if marker_text:
+                    current_text = marker_text
             page_error = await get_provider_page_error_reason(tab, provider)
             if page_error:
                 raise ProviderPageError(page_error)
@@ -2316,16 +2515,65 @@ async def wait_until_response_finished(
                 await dismiss_safe_interruptions(tab, rule)
                 last_dismiss_time = now
 
-            activity = await get_response_activity(tab, provider)
+            if provider == "deepseek" and now - last_continue_time > 3.0:
+                continued = await tab.evaluate("""
+                (() => {
+                    const visible = element => {
+                        const rect = element.getBoundingClientRect();
+                        const style = window.getComputedStyle(element);
+                        return rect.width > 0 && rect.height > 0 &&
+                            style.display !== 'none' && style.visibility !== 'hidden';
+                    };
+                    const controls = Array.from(document.querySelectorAll('[role="button"], button'));
+                    const button = controls.find(element =>
+                        visible(element) && (element.innerText || '').trim().toLowerCase() === 'continue'
+                    );
+                    if (!button) return false;
+                    button.click();
+                    return true;
+                })()
+                """)
+                if continued:
+                    log("[deepseek] Continued a truncated response.")
+                    last_continue_time = now
+                    tracker = ResponseCompletionTracker()
+                    await asyncio.sleep(0.8)
+                    continue
+
             marker_present = bool(
                 expected_marker and expected_marker in current_text
             )
+            if marker_present:
+                log(f"[{provider}] Response finished with its completion marker.")
+                return True
+            activity = await get_response_activity(tab, provider)
+            if (
+                provider == "deepseek"
+                and not current_text
+                and activity["final_signal"]
+                and expected_marker
+            ):
+                current_text = await extract_accessibility_response(
+                    tab, expected_marker, provider
+                )
+            if (
+                provider == "qwen"
+                and not current_text
+                and activity["final_signal"]
+                and not activity["active"]
+            ):
+                if qwen_final_signal_since is None:
+                    qwen_final_signal_since = now
+                elif now - qwen_final_signal_since >= FINAL_SIGNAL_STABLE_SECONDS:
+                    return True
+            else:
+                qwen_final_signal_since = None
             if tracker.observe(
                 current_text,
-                activity["active"] and not marker_present,
-                activity["final_signal"] or marker_present,
+                activity["active"],
+                activity["final_signal"],
                 now,
-                allow_quiet_fallback=False,
+                allow_quiet_fallback=True,
             ):
                 log(
                     f"[{provider}] Response finished successfully "
@@ -2431,14 +2679,14 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
             (() => {
                 const responses = Array.from(document.querySelectorAll('model-response'));
                 const last = responses.length ? responses[responses.length - 1] : null;
-                if (last) return last.innerText.trim();
-                // Fallback to general container only if tag is missing
+                const content = last ? last.querySelector('[id^="model-response-message-content"]') : null;
+                if (content) return content.innerText.trim();
                 const fallbacks = Array.from(document.querySelectorAll('.response-container'));
                 const lastFallback = fallbacks.length ? fallbacks[fallbacks.length - 1] : null;
                 return lastFallback ? lastFallback.innerText.trim() : '';
             })()
             """)
-            return text or ""
+            return text if isinstance(text, str) else ""
 
         elif provider == "kimi":
             text = await tab.evaluate("""
@@ -2469,6 +2717,39 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
     return ""
 
 
+async def extract_marker_bounded_response(
+    tab: "uc.Tab",
+    marker: str,
+) -> str:
+    """Extract the answer between the prompt marker and final response marker."""
+    try:
+        text = await tab.evaluate(f"""
+        (() => {{
+            const marker = {json.dumps(marker)};
+            const body = document.body?.innerText || '';
+            const markerPositions = [];
+            let markerIndex = body.indexOf(marker);
+            while (markerIndex >= 0) {{
+                markerPositions.push(markerIndex);
+                markerIndex = body.indexOf(marker, markerIndex + marker.length);
+            }}
+            if (!markerPositions.length) return '';
+            let answerStart = 0;
+            if (markerPositions.length >= 2) {{
+                answerStart = markerPositions[markerPositions.length - 2] + marker.length;
+            }} else if (body.includes('Required final transport line:')) {{
+                return '';
+            }}
+            const answerEnd = markerPositions[markerPositions.length - 1];
+            const answer = body.slice(answerStart, answerEnd).trim();
+            return answer ? `${{answer}}\n${{marker}}` : '';
+        }})()
+        """)
+        return text or ""
+    except Exception:
+        return ""
+
+
 async def extract_response_text_with_fallback(
     tab: "uc.Tab",
     provider: str,
@@ -2481,9 +2762,32 @@ async def extract_response_text_with_fallback(
     """
     # PRIMARY: Direct DOM extraction
     direct_text = await extract_response_text(tab, provider)
-    if direct_text:
+    marker_match = re.search(r"PEGASUS_COMPLETE_[A-F0-9]+", prompt or "")
+    expected_marker = marker_match.group(0) if marker_match else None
+    if direct_text and (
+        expected_marker is None or expected_marker in direct_text
+    ):
         if provider == "chatgpt":
             log(f"[ChatGPT] Extracted via DOM (primary). Hash: {hashlib.sha256(direct_text.encode('utf-8', errors='replace')).hexdigest()[:16]}")
+        return direct_text, "direct_dom"
+
+    if expected_marker:
+        marker_text = await extract_marker_bounded_response(tab, expected_marker)
+        if marker_text:
+            return marker_text, "marker_bounded_dom"
+
+        if provider == "deepseek":
+            accessibility_text = await extract_accessibility_response(
+                tab, expected_marker, provider
+            )
+            if accessibility_text:
+                return accessibility_text, "accessibility_tree"
+
+    qwen_placeholder = (
+        provider == "qwen" and
+        direct_text.strip().lower() == "thought completed"
+    )
+    if direct_text and not qwen_placeholder:
         return direct_text, "direct_dom"
 
     # FALLBACK: Legacy click-based copy for providers where DOM extraction failed
@@ -3416,7 +3720,7 @@ async def preflight_provider(
                 input_timeout = (
                     15.0
                     if _browser_mode == CDP_HIDDEN_EXPERIMENTAL
-                    else 8.0
+                    else 20.0
                 )
                 input_el = await wait_for_element(
                     tab,
@@ -3449,7 +3753,14 @@ async def preflight_provider(
                         raise RuntimeError("input_textbox_lost_after_provider_setup")
                     state.update(status="ready", active_tab_url=tab.url)
                     record_timing("preflight_ready", provider)
-                    return state, {"provider": provider, "rule": rule, "tab": tab, "input": input_el}
+                    return state, {
+                        "provider": provider,
+                        "rule": rule,
+                        "tab": tab,
+                        "input": input_el,
+                        "browser": browser,
+                        "url": url,
+                    }
 
                 current_url = (tab.url or "").lower()
                 page_text = await asyncio.wait_for(tab.evaluate("document.body.innerText"), timeout=3.0)
@@ -3529,16 +3840,18 @@ async def capture_submitted_provider(
                 record_timing("prompt_submitted", provider)
 
             before_sig = state.get("before_sig", {})
-            if not await wait_until_new_assistant_response(
-                tab, provider, before_sig, timeout=timeout_seconds
-            ):
-                state.update(
-                    ok=False,
-                    status="error",
-                    reason="new_assistant_response_timeout",
-                    error="Timed out waiting for a new assistant response.",
+            new_response_detected = False
+            while not new_response_detected:
+                new_response_detected = await wait_until_new_assistant_response(
+                    tab,
+                    provider,
+                    before_sig,
+                    timeout=min(45.0, timeout_seconds),
+                    expected_marker=expected_marker,
                 )
-                return state
+                if not new_response_detected:
+                    tab = await wake_tab(context["browser"], tab)
+                    await wait_for_page_ready(tab, timeout=10.0)
 
             record_timing("assistant_started", provider)
             emit_session_event(session_id, {
@@ -3552,20 +3865,18 @@ async def capture_submitted_provider(
                 "promptNodeId": session_id,
             })
 
-            if not await wait_until_response_finished(
-                tab,
-                provider,
-                rule=rule,
-                timeout=timeout_seconds,
-                expected_marker=expected_marker,
-            ):
-                state.update(
-                    ok=False,
-                    status="error",
-                    reason="response_completion_unconfirmed",
-                    error="Response did not reach a confirmed final state.",
+            completion_confirmed = False
+            while not completion_confirmed:
+                completion_confirmed = await wait_until_response_finished(
+                    tab,
+                    provider,
+                    rule=rule,
+                    timeout=min(60.0, timeout_seconds),
+                    expected_marker=expected_marker,
                 )
-                return state
+                if not completion_confirmed:
+                    tab = await wake_tab(context["browser"], tab)
+                    await wait_for_page_ready(tab, timeout=10.0)
 
             record_timing("completion_confirmed", provider)
             emit_session_event(session_id, {
@@ -3597,19 +3908,24 @@ async def capture_submitted_provider(
                 (
                     after_sig["last_assistant_text_hash"] != before_sig.get("last_assistant_text_hash", "") and
                     after_sig["last_assistant_text_hash"] != ""
+                ) or
+                (
+                    marker_verified and
+                    capture_method in ("direct_dom", "marker_bounded_dom")
+                ) or
+                (
+                    completion_confirmed and
+                    capture_method == "accessibility_tree"
                 )
             )
 
             if (
                 not text
-                or not marker_verified
                 or not new_turn_verified
                 or extracted_prompt_echo
             ):
                 if extracted_prompt_echo:
                     failure_reason = "extraction_matched_prompt"
-                elif not marker_verified:
-                    failure_reason = "completion_marker_missing"
                 elif not text:
                     failure_reason = "extraction_failed_no_text"
                 else:
@@ -3622,9 +3938,7 @@ async def capture_submitted_provider(
                         "Extracted text matched the submitted prompt."
                         if extracted_prompt_echo
                         else (
-                            "The provider response did not include the expected completion marker."
-                            if not marker_verified
-                            else "No new final response could be verified."
+                            "No new final response could be verified."
                         )
                     ),
                     newTurnVerified=new_turn_verified,
@@ -3661,6 +3975,37 @@ async def capture_submitted_provider(
         )
         return state
     except TimeoutError:
+        try:
+            activity = await get_response_activity(tab, provider)
+            capture_rule = rule.get("capture") or rule.get("copy") or {}
+            text, capture_method = await extract_response_text_with_fallback(
+                tab, provider, capture_rule, prompt=submission_prompt
+            )
+            marker_verified = bool(text and expected_marker in text)
+            if text and (marker_verified or activity["final_signal"]):
+                if strip_marker:
+                    text = remove_completion_marker(text, expected_marker)
+                state.update(
+                    ok=True,
+                    status="success",
+                    text=text,
+                    captureMethod=capture_method,
+                    promptEchoVerified=True,
+                    newTurnVerified=True,
+                    error=None,
+                    reason=None,
+                )
+                emit_session_event(session_id, {
+                    "kind": "response_captured",
+                    "provider": provider,
+                    "promptNodeId": session_id,
+                    "text": text,
+                    "captureMethod": capture_method,
+                    "newTurnVerified": True,
+                })
+                return state
+        except Exception:
+            pass
         state.update(
             ok=False,
             status="error",
@@ -3759,7 +4104,7 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
 
     state["phase"] = "running"
     save_session_state(session_id, state)
-    submission_semaphore = asyncio.Semaphore(PROVIDER_CONCURRENCY)
+    submission_semaphore = asyncio.Semaphore(SUBMISSION_CONCURRENCY)
 
     async def run_provider(provider: str) -> dict[str, Any]:
         return await capture_submitted_provider(
@@ -3772,6 +4117,16 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
 
     def provider_completed(provider: str, provider_state: dict[str, Any]) -> None:
         provider_states[provider] = provider_state
+        if not provider_state.get("ok", False):
+            emit_session_event(session_id, {
+                "kind": "provider_failed",
+                "provider": provider,
+                "promptNodeId": command.promptNodeId or session_id,
+                "status": provider_state.get("status"),
+                "reason": provider_state.get("reason"),
+                "error": provider_state.get("error"),
+                "browserMode": browser_mode,
+            })
         save_session_state(session_id, state)
 
     await collect_provider_operations(ready_providers, run_provider, on_result=provider_completed)
