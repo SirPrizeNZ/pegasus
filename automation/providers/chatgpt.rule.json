@@ -8,6 +8,8 @@
   "input": {
     "confidence": "green",
     "selectors": [
+      "div.ProseMirror[contenteditable=\"true\"][aria-label=\"Ask ChatGPT\"]",
+      "div[contenteditable=\"true\"][role=\"textbox\"][data-composer-markdown]",
       "#prompt-textarea[contenteditable=\"true\"]",
       "div[role=\"textbox\"][aria-label=\"Chat with ChatGPT\"][contenteditable=\"true\"]",
       "textarea[name=\"prompt-textarea\"][aria-label=\"Chat with ChatGPT\"]"

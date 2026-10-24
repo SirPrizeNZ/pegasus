@@ -129,12 +129,13 @@ PROVIDER_URLS = {
     "gemini": "https://gemini.google.com/app",
     "claude": "https://claude.ai/",
     "zai": "https://chat.z.ai/",
-    "kimi": "https://www.kimi.com/",
+    "kimi": "https://www.kimi.ai/",
     "deepseek": "https://chat.deepseek.com/",
     "qwen": "https://chat.qwen.ai/",
 }
 
-# Hard timeout per provider (seconds) to prevent hangs
+# Legacy single-command deadlines. Prompt sessions do not use these: once a
+# provider accepts a prompt, it may work until completion or explicit user stop.
 PROVIDER_TIMEOUTS = {
     "chatgpt": 600.0,
     "grok": 180.0,
@@ -146,9 +147,18 @@ PROVIDER_TIMEOUTS = {
     "qwen": 300.0,
 }
 
-PROVIDER_CONCURRENCY = 4
-SUBMISSION_CONCURRENCY = 1
+# Preflight mostly waits on already-open tabs; capping it below the provider
+# count let one hung provider hold a slot and delay providers queued behind it.
+PROVIDER_CONCURRENCY = 8
+# Submission covers insert + send + echo check only; tabs are independent and
+# the OS clipboard has its own lock. Set PEGASUS_SUBMISSION_CONCURRENCY=1 to
+# fall back to fully serial submission.
+SUBMISSION_CONCURRENCY = max(1, int(os.environ.get("PEGASUS_SUBMISSION_CONCURRENCY", "3")))
 PREFLIGHT_TIMEOUT = 60.0
+EARLY_WAKE_AFTER_SECONDS = 6.0
+# Waking never abandons a reply; it only nudges a tab that has shown no sign
+# of a new turn, so the cadence can be shorter than the slowest providers.
+RESPONSE_START_WAKE_SECONDS = 25.0
 KEYBOARD_TYPING_MAX_LENGTH = 0
 CLIPBOARD_LOCK = asyncio.Lock()
 VISIBLE_DIAGNOSTIC = "VISIBLE_DIAGNOSTIC"
@@ -193,9 +203,12 @@ _hidden_focus_restore_pid: int | None = None
 # A native final-response action is the strongest cross-provider completion
 # signal available in the browser UI.  If a provider changes its DOM and that
 # signal disappears, fall back to a deliberately longer quiet period rather
-# than copying after a short pause between reasoning phases.
+# than copying after a short pause between reasoning phases. While a stop or
+# streaming indicator is still showing, the model may be between thinking
+# phases, so the quiet window is stretched much further.
 FINAL_SIGNAL_STABLE_SECONDS = 2.4
-QUIET_FALLBACK_STABLE_SECONDS = 15.0
+QUIET_FALLBACK_STABLE_SECONDS = 30.0
+ACTIVE_QUIET_FALLBACK_MULTIPLIER = 4
 
 
 class ProviderPageError(RuntimeError):
@@ -275,7 +288,7 @@ class ResponseCompletionTracker:
         if final_signal and not active and final_for >= self.final_signal_seconds:
             return True
         quiet_seconds = (
-            self.quiet_fallback_seconds * 2
+            self.quiet_fallback_seconds * ACTIVE_QUIET_FALLBACK_MULTIPLIER
             if active
             else self.quiet_fallback_seconds
         )
@@ -1148,6 +1161,7 @@ async def wake_tab(browser: "uc.Browser", tab: "uc.Tab") -> "uc.Tab":
     async with _tab_activation_lock:
         await browser.send(cdp.target.activate_target(tab.target.target_id))
         await asyncio.sleep(1.0)
+    await keep_tab_rendering(tab)
     return tab
 
 
@@ -1227,8 +1241,8 @@ async def find_or_open_tab(
                     clean_url = "https://gemini.google.com/app"
                 elif "deepseek.com" in domain and ("/chat/s/" in tab.url or "/a/chat/" in tab.url or len(tab.url.split("deepseek.com")[-1].strip("/")) > 2):
                     clean_url = "https://chat.deepseek.com/"
-                elif "kimi.com" in domain and "/chat/" in tab.url:
-                    clean_url = "https://www.kimi.com/"
+                elif "kimi." in domain and "/chat/" in tab.url:
+                    clean_url = "https://www.kimi.ai/"
                 elif "qwen.ai" in domain and ("/c/" in tab.url or len(tab.url.split("qwen.ai")[-1].strip("/")) > 2):
                     clean_url = "https://chat.qwen.ai/"
 
@@ -1265,12 +1279,46 @@ async def find_or_open_tab(
     return await open_background_tab(browser, url)
 
 
+async def keep_tab_rendering(tab: "uc.Tab") -> None:
+    """Make a background or off-screen tab render like the foreground one.
+
+    Chrome freezes animation frames (and most timers) for background tabs and
+    off-screen windows even with the anti-throttling launch flags, so provider
+    UIs stalled until someone looked at them. Focus emulation reports the page
+    as visible and focused natively, without patching page JavaScript. The
+    setting survives navigation, but is per connection, so it is re-applied
+    each time a provider tab is handed out.
+    """
+    if cdp is None:
+        return
+    try:
+        await tab.send(cdp.emulation.set_focus_emulation_enabled(True))
+    except Exception as exc:
+        log(f"Focus emulation unavailable for {tab.url} (non-fatal): {exc}")
+
+
+async def open_provider_tab(
+    browser: "uc.Browser",
+    url: str,
+    clean_stale_thread: bool = True,
+    preferred_url: str | None = None,
+) -> "uc.Tab":
+    tab = await find_or_open_tab(
+        browser,
+        url,
+        clean_stale_thread=clean_stale_thread,
+        preferred_url=preferred_url,
+    )
+    await keep_tab_rendering(tab)
+    return tab
+
+
 async def wait_for_element(tab: "uc.Tab", selectors: list[str], timeout: float = 10.0) -> "uc.Element | None":
     start_time = time.monotonic()
     while time.monotonic() - start_time < timeout:
         for selector in selectors:
             try:
-                el = await tab.select(selector)
+                el = await tab.select(selector, timeout=0)
                 if el:
                     return el
             except Exception:
@@ -1284,7 +1332,7 @@ async def wait_for_last_element(tab: "uc.Tab", selectors: list[str], timeout: fl
     while time.monotonic() - start_time < timeout:
         for selector in selectors:
             try:
-                els = await tab.select_all(selector)
+                els = await tab.select_all(selector, timeout=0)
                 if els:
                     return els[-1]
             except Exception:
@@ -1297,12 +1345,104 @@ async def count_elements(tab: "uc.Tab", selectors: list[str]) -> int:
     count = 0
     for selector in selectors:
         try:
-            els = await tab.select_all(selector)
+            els = await tab.select_all(selector, timeout=0)
             if els:
                 count = max(count, len(els))
         except Exception:
             pass
     return count
+
+
+COMPOSER_MARKER_SELECTOR = "[data-pegasus-composer]"
+
+# Rule selectors go stale whenever a provider ships a redesign, so the composer
+# is located in three passes: visible rule matches, then a scored scan of every
+# visible editable on the page, then hidden rule matches as a last resort. The
+# winner is tagged so every later step targets the exact same element.
+COMPOSER_LOCATOR_JS = """
+((selectors) => {
+    const EDITABLE = 'textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [contenteditable=""]';
+    const isEditable = el => el.matches(EDITABLE) && !el.disabled && !el.readOnly &&
+        el.getAttribute('aria-disabled') !== 'true';
+    const visible = el => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width >= 40 && rect.height >= 12 &&
+            style.display !== 'none' && style.visibility !== 'hidden' &&
+            Number(style.opacity || 1) > 0.05 && !el.closest('[aria-hidden="true"]');
+    };
+    const resolve = el => {
+        if (isEditable(el)) return el;
+        return Array.from(el.querySelectorAll(EDITABLE)).find(isEditable) || null;
+    };
+    const mark = (el, how) => {
+        document.querySelectorAll('[data-pegasus-composer]').forEach(other => {
+            if (other !== el) other.removeAttribute('data-pegasus-composer');
+        });
+        el.setAttribute('data-pegasus-composer', how);
+        return how;
+    };
+    const ruleMatches = [];
+    for (const selector of selectors) {
+        let found = [];
+        try { found = Array.from(document.querySelectorAll(selector)); } catch (e) { continue; }
+        for (const el of found) {
+            const target = resolve(el);
+            if (target && !ruleMatches.includes(target)) ruleMatches.push(target);
+        }
+    }
+    const visibleRule = ruleMatches.find(visible);
+    if (visibleRule) return mark(visibleRule, 'rule');
+
+    const hint = /(message|ask|prompt|chat|type|send|help|anything)/i;
+    const scored = Array.from(document.querySelectorAll(EDITABLE))
+        .filter(el => isEditable(el) && visible(el) && el.getAttribute('tabindex') !== '-1')
+        .filter(el => !el.closest('[data-message-author-role], .message-edit, [class*="edit-message"]'))
+        .map(el => {
+            const rect = el.getBoundingClientRect();
+            const label = [
+                el.getAttribute('placeholder'), el.getAttribute('aria-label'),
+                el.getAttribute('data-placeholder'), el.id, el.className,
+            ].filter(v => typeof v === 'string').join(' ');
+            let score = Math.min(rect.width, 1200) / 12;
+            if (hint.test(label)) score += 60;
+            if (el.getAttribute('role') === 'textbox' || el.tagName === 'TEXTAREA') score += 20;
+            if (el.closest('form')) score += 15;
+            if (rect.top > window.innerHeight * 0.35) score += 25;
+            if (document.activeElement === el) score += 10;
+            return { el, score };
+        })
+        .sort((a, b) => b.score - a.score);
+    if (scored.length) return mark(scored[0].el, 'heuristic');
+    if (ruleMatches.length) return mark(ruleMatches[0], 'rule_hidden');
+    return '';
+})
+"""
+
+
+async def find_composer(
+    tab: "uc.Tab",
+    selectors: list[str],
+    timeout: float = 10.0,
+) -> "uc.Element | None":
+    """Locate the prompt composer, falling back past stale rule selectors."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            how = await tab.evaluate(
+                f"({COMPOSER_LOCATOR_JS})({json.dumps(selectors)})"
+            )
+            if how:
+                el = await tab.select(COMPOSER_MARKER_SELECTOR, timeout=0)
+                if el:
+                    if how != "rule":
+                        log(f"Composer located via {how} fallback (rule selectors: {selectors[:1]})")
+                    return el
+        except Exception as exc:
+            log(f"Composer lookup tick failed (non-fatal): {exc}")
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(0.4)
 
 
 async def wait_for_page_ready(tab: "uc.Tab", timeout: float = 20.0) -> bool:
@@ -1315,6 +1455,88 @@ async def wait_for_page_ready(tab: "uc.Tab", timeout: float = 20.0) -> bool:
         except Exception:
             pass
         await asyncio.sleep(0.25)
+    return False
+
+
+QWEN_PREFERRED_MODEL = "Qwen3.8-Max"
+
+# Model labels are compared with spacing and punctuation removed so
+# "Qwen3.8-Max", "Qwen 3.8 Max" and "qwen3.8max" all match.
+QWEN_MODEL_JS = """
+((preferred, action) => {
+    const norm = text => (text || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
+    const want = norm(preferred);
+    const visible = el => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 &&
+            style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const trigger = document.querySelector('[aria-label="Select Model"], .wms-trigger');
+    const current = norm(trigger?.querySelector('.wms-trigger__text')?.innerText || trigger?.innerText);
+    if (action === 'current') return current;
+    if (action === 'open') {
+        if (!trigger) return false;
+        const target = trigger.closest('.ant-dropdown-trigger') || trigger;
+        for (const type of ['mouseover', 'mouseenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+        }
+        return true;
+    }
+    const firstLine = el => norm((el.innerText || '').split('\\n')[0]);
+    const candidates = Array.from(document.querySelectorAll(
+        '[role="option"], [role="menuitem"], .ant-dropdown li, .ant-dropdown [class*="item"], [class*="model-item"], [class*="wms-"] [class*="item"]'
+    )).filter(el => visible(el) && !trigger?.contains(el));
+    const exact = candidates.filter(el => firstLine(el) === want);
+    const loose = candidates.filter(el => firstLine(el).startsWith(want));
+    const pick = (exact.length ? exact : loose)
+        .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)[0];
+    if (!pick) return false;
+    pick.scrollIntoView({ block: 'nearest' });
+    pick.click();
+    return true;
+})
+"""
+
+
+async def select_qwen_model(tab: "uc.Tab", preferred: str = QWEN_PREFERRED_MODEL) -> bool:
+    """Select the preferred Qwen model from the top-left model dropdown."""
+    want = "".join(ch for ch in preferred.lower() if ch.isalnum() or ch == ".")
+
+    async def run(action: str) -> Any:
+        return await tab.evaluate(f"({QWEN_MODEL_JS})({json.dumps(preferred)}, {json.dumps(action)})")
+
+    # The header trigger renders after the composer on cold loads.
+    current = ""
+    for _ in range(10):
+        current = await run("current")
+        if current:
+            break
+        await asyncio.sleep(0.3)
+    if current == want:
+        log(f"Qwen model already set to {preferred}.")
+        return True
+    if not current:
+        log("Qwen model selector not found; continuing with the page default.")
+        return False
+
+    for attempt in range(3):
+        if not await run("open"):
+            break
+        for _ in range(8):
+            await asyncio.sleep(0.25)
+            if await run("pick"):
+                await asyncio.sleep(0.4)
+                current = await run("current")
+                if current == want:
+                    log(f"Selected Qwen model {preferred}.")
+                    return True
+                break
+        await tab.evaluate(
+            "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))"
+        )
+        await asyncio.sleep(0.3)
+    log(f"Could not select Qwen model {preferred} (current: {current}); continuing.")
     return False
 
 
@@ -1332,6 +1554,10 @@ async def prepare_provider_composer(tab: "uc.Tab", provider: str) -> None:
         if disabled:
             log("Disabled Z.ai Deep Think for prompt reliability.")
             await asyncio.sleep(0.3)
+        return
+
+    if provider == "qwen":
+        await select_qwen_model(tab)
         return
 
     if provider != "kimi":
@@ -1602,11 +1828,14 @@ async def send_prompt_on_loaded_tab(
     input_el: Any | None = None,
 ) -> bool:
     input_selectors = get_selectors(rule.get("input"))
-    log(f"Locating current input textbox using selectors: {input_selectors}")
-    current_input = await wait_for_element(tab, input_selectors, timeout=8)
+    log(f"[{provider}] Locating current input textbox using selectors: {input_selectors}")
+    current_input = await find_composer(tab, input_selectors, timeout=8)
+    # Later readiness/echo checks query the DOM directly; lead with the
+    # element find_composer tagged so they agree with what was filled.
+    input_selectors = [COMPOSER_MARKER_SELECTOR, *input_selectors]
     input_el = current_input or input_el
     if not input_el:
-        log(f"Error: Input textbox not found for {provider}")
+        log(f"[{provider}] Error: Input textbox not found")
         provider_states[provider]["status"] = "error"
         provider_states[provider]["reason"] = "input_textbox_not_found"
         return False
@@ -1618,16 +1847,16 @@ async def send_prompt_on_loaded_tab(
     })
 
     before_sig = await get_conversation_signature(tab, provider)
-    log(f"Captured beforeSig for {provider}: {before_sig}")
+    log(f"[{provider}] Captured beforeSig: {before_sig}")
     provider_states[provider]["before_sig"] = before_sig
 
-    log(f"Focusing and inserting prompt into {provider}...")
+    log(f"[{provider}] Focusing and inserting prompt...")
     try:
         insert_method = await insert_prompt_text(tab, input_el, prompt, provider)
     except Exception as exc:
         if "No node with given id" not in str(exc):
             raise
-        input_el = await wait_for_element(tab, input_selectors, timeout=8)
+        input_el = await find_composer(tab, input_selectors, timeout=8)
         if not input_el:
             raise
         insert_method = await insert_prompt_text(tab, input_el, prompt, provider)
@@ -1642,18 +1871,18 @@ async def send_prompt_on_loaded_tab(
     send_selectors = get_selectors(rule.get("send"))
     prompt_submitted = False
     send_ready = await wait_for_send_ready(tab, input_selectors, send_selectors, timeout=5.0)
-    log(f"Send readiness for {provider}: {send_ready}")
+    log(f"[{provider}] Send readiness: {send_ready}")
 
-    log(f"Try 1: Clicking send button using selectors: {send_selectors}")
+    log(f"[{provider}] Try 1: Clicking send button using selectors: {send_selectors}")
     send_el = await wait_for_element(tab, send_selectors, timeout=3)
     if send_el:
         try:
             sel_query = send_selectors[0].replace("'", "\\'")
             is_disabled = await tab.evaluate(f"document.querySelector('{sel_query}')?.disabled")
-            log(f"Send button disabled state: {is_disabled}")
+            log(f"[{provider}] Send button disabled state: {is_disabled}")
             if not is_disabled:
                 await send_el.click()
-                log("Clicked send button. Verifying echo...")
+                log(f"[{provider}] Clicked send button. Verifying echo...")
                 prompt_submitted = await wait_until_submission_observed(
                     tab,
                     provider,
@@ -1663,62 +1892,62 @@ async def send_prompt_on_loaded_tab(
                     timeout=8.0 if provider == "gemini" else 4.0,
                 )
                 if prompt_submitted:
-                    log("Prompt submission detected after click.")
+                    log(f"[{provider}] Prompt submission detected after click.")
         except Exception as e:
-            log(f"Click attempt failed: {str(e)}")
+            log(f"[{provider}] Click attempt failed: {str(e)}")
 
     if not prompt_submitted:
-        log("Try 2: Attempting JS click on send buttons...")
+        log(f"[{provider}] Try 2: Attempting JS click on send buttons...")
         for sel in send_selectors:
             try:
                 sel_query = sel.replace("'", "\\'")
                 await tab.evaluate(f"document.querySelector('{sel_query}')?.click()")
-                log(f"JS clicked selector: {sel}. Verifying echo...")
+                log(f"[{provider}] JS clicked selector: {sel}. Verifying echo...")
                 prompt_submitted = await wait_until_submission_observed(
                     tab, provider, prompt, before_sig, input_selectors, timeout=1.0
                 )
                 if prompt_submitted:
-                    log("Prompt submission detected after JS click.")
+                    log(f"[{provider}] Prompt submission detected after JS click.")
                 if prompt_submitted:
                     break
             except Exception as e:
-                log(f"JS click on {sel} failed: {str(e)}")
+                log(f"[{provider}] JS click on {sel} failed: {str(e)}")
 
     if not prompt_submitted:
-        log("Try 3: Pressing Enter key on input field...")
+        log(f"[{provider}] Try 3: Pressing Enter key on input field...")
         try:
             await input_el.focus()
             await input_el.send_keys("\n")
-            log("Sent Enter key. Verifying echo...")
+            log(f"[{provider}] Sent Enter key. Verifying echo...")
             prompt_submitted = await wait_until_submission_observed(
                 tab, provider, prompt, before_sig, input_selectors, timeout=1.0
             )
             if prompt_submitted:
-                log("Prompt submission detected after Enter key.")
+                log(f"[{provider}] Prompt submission detected after Enter key.")
         except Exception as e:
-            log(f"Enter keypress failed: {str(e)}")
+            log(f"[{provider}] Enter keypress failed: {str(e)}")
 
     if not prompt_submitted:
-        log("Try 4: Dispatching Keydown Enter Event...")
+        log(f"[{provider}] Try 4: Dispatching Keydown Enter Event...")
         try:
             await input_el.focus()
             await tab.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true}))")
-            log("Dispatched Keydown Enter Event. Verifying echo...")
+            log(f"[{provider}] Dispatched Keydown Enter Event. Verifying echo...")
             prompt_submitted = await wait_until_submission_observed(
                 tab, provider, prompt, before_sig, input_selectors, timeout=1.0
             )
             if prompt_submitted:
-                log("Prompt submission detected after Keydown Enter event.")
+                log(f"[{provider}] Prompt submission detected after Keydown Enter event.")
         except Exception as e:
-            log(f"Keydown Enter dispatch failed: {str(e)}")
+            log(f"[{provider}] Keydown Enter dispatch failed: {str(e)}")
 
     prompt_echo_verified = prompt_submitted or await wait_until_user_prompt_appears(
         tab, provider, prompt, before_sig, timeout=4.0
     )
-    log(f"Prompt echo verified: {prompt_echo_verified}")
+    log(f"[{provider}] Prompt echo verified: {prompt_echo_verified}")
 
     after_send_sig = await get_conversation_signature(tab, provider)
-    log(f"Captured after_send_sig for {provider}: {after_send_sig}")
+    log(f"[{provider}] Captured after_send_sig: {after_send_sig}")
     provider_states[provider]["after_send_sig"] = after_send_sig
 
     if prompt_submitted or prompt_echo_verified:
@@ -1727,13 +1956,13 @@ async def send_prompt_on_loaded_tab(
             "provider": provider,
             "promptNodeId": session_id,
         })
-        log(f"Successfully submitted prompt to {provider}.")
+        log(f"[{provider}] Successfully submitted prompt.")
         provider_states[provider]["status"] = "submitted"
         provider_states[provider]["ok"] = True
         provider_states[provider]["active_tab_url"] = tab.url
         return True
 
-    log(f"Failed to verify prompt submission for {provider}.")
+    log(f"[{provider}] Failed to verify prompt submission.")
     provider_states[provider]["status"] = "error"
     provider_states[provider]["reason"] = "send_verification_failed"
     provider_states[provider]["error"] = "Failed to submit prompt (prompt echo not verified)."
@@ -1821,6 +2050,41 @@ def remove_completion_marker(text: str, marker: str) -> str:
     if marker_index < 0:
         return text.strip()
     return text[:marker_index].rstrip()
+
+
+# ChatGPT has shipped several turn layouts; resolve turns once, newest last,
+# so signature, echo, activity and extraction always agree.
+CHATGPT_TURNS_JS = """
+    const chatgptTurns = () => {
+        const legacy = Array.from(document.querySelectorAll('section[data-testid^="conversation-turn-"]'));
+        if (legacy.length) {
+            return {
+                users: legacy.map(t => t.querySelector('[data-message-author-role="user"]')).filter(Boolean),
+                assistants: legacy
+                    .filter(t => t.querySelector('[data-message-author-role="assistant"]') || t.querySelector('.markdown'))
+                    .map(t => ({ unit: t, text: t.querySelector('[data-message-author-role="assistant"]') || t.querySelector('.markdown') })),
+            };
+        }
+        const users = Array.from(document.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]'))
+            .map(u => u.querySelector('[data-user-message-bubble="true"]') || u);
+        const assistants = Array.from(document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]'))
+            .map(a => ({ unit: a, text: a.querySelector('[data-markdown-text-style="assistant-message"]') || a }));
+        if (users.length || assistants.length) return { users, assistants };
+        return {
+            users: Array.from(document.querySelectorAll('[data-message-author-role="user"]')),
+            assistants: Array.from(document.querySelectorAll('[data-message-author-role="assistant"]')).map(a => ({ unit: a, text: a })),
+        };
+    };
+    const chatgptFinalSignal = (last, visible) => {
+        if (!last) return false;
+        if (Array.from(last.unit.querySelectorAll('button[data-testid="copy-turn-action-button"]')).some(visible)) return true;
+        // Newer layouts render the action bar as a sibling after the turn.
+        return Array.from(document.querySelectorAll(
+            'button[aria-label="Rate response"], button[aria-label="Regenerate response"]'
+        )).some(button => visible(button) &&
+            (last.unit.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING));
+    };
+"""
 
 
 async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, Any]:
@@ -1928,24 +2192,23 @@ async def get_conversation_signature(tab: "uc.Tab", provider: str) -> dict[str, 
         elif provider == "chatgpt":
             js = """
             (() => {
-                const turns = Array.from(document.querySelectorAll('section[data-testid^="conversation-turn-"]'));
-                const assistants = turns.filter(t => t.querySelector('[data-message-author-role="assistant"]'));
-                const users = turns.filter(t => t.querySelector('[data-message-author-role="user"]'));
-                const lastA = assistants.length ? assistants[assistants.length - 1] : null;
-                const lastU = users.length ? users[users.length - 1] : null;
-                const aEl = lastA ? lastA.querySelector('[data-message-author-role="assistant"]') : null;
-                const uEl = lastU ? lastU.querySelector('[data-message-author-role="user"]') : null;
+                /*CHATGPT_TURNS*/
+                const { users, assistants } = chatgptTurns();
+                const lastA = assistants.at(-1);
+                const lastU = users.at(-1);
                 return JSON.stringify({
                     assistant_count: assistants.length,
-                    last_assistant_text: aEl ? aEl.innerText.trim() : '',
-                    last_user_text: uEl ? uEl.innerText.trim() : ''
+                    user_count: users.length,
+                    last_assistant_text: lastA ? lastA.text.innerText.trim() : '',
+                    last_user_text: lastU ? lastU.innerText.trim() : ''
                 });
             })()
-            """
+            """.replace("/*CHATGPT_TURNS*/", CHATGPT_TURNS_JS)
             raw = await tab.evaluate(js)
             if raw:
                 data = json.loads(raw)
                 sig["assistant_count"] = data.get("assistant_count", 0)
+                sig["user_count"] = data.get("user_count", 0)
                 sig["last_assistant_text_hash"] = _hash_text(data.get("last_assistant_text", ""))
                 sig["last_user_text_hash"] = _hash_text(data.get("last_user_text", ""))
 
@@ -2102,6 +2365,11 @@ async def wait_until_user_prompt_appears(
                     last_user_text = await tab.evaluate(js)
                     if last_user_text and prompt_prefix in last_user_text.strip().lower():
                         return True
+                    if isinstance(last_user_text, str) and last_user_text.strip():
+                        log(
+                            f"[{provider}] Accepting user-turn change without prompt match; "
+                            f"last user text starts: {last_user_text.strip()[:60]!r}"
+                        )
                 # If we can't extract text but hash changed, accept it
                 return True
         except Exception:
@@ -2131,13 +2399,11 @@ def _get_last_user_text_js(provider: str) -> str:
         """,
         "chatgpt": """
         (() => {
-            const turns = Array.from(document.querySelectorAll('section[data-testid^="conversation-turn-"]'));
-            const users = turns.filter(t => t.querySelector('[data-message-author-role="user"]'));
-            const last = users.length ? users[users.length - 1] : null;
-            const el = last ? last.querySelector('[data-message-author-role="user"]') : null;
-            return el ? el.innerText.trim() : '';
+            /*CHATGPT_TURNS*/
+            const last = chatgptTurns().users.at(-1);
+            return last ? last.innerText.trim() : '';
         })()
-        """,
+        """.replace("/*CHATGPT_TURNS*/", CHATGPT_TURNS_JS),
         "grok": """
         (() => {
             const msgs = Array.from(document.querySelectorAll('[data-testid="user-message"], [data-testid="userMessage"], [data-testid="grokPrompt"]'));
@@ -2351,13 +2617,10 @@ async def get_response_activity(tab: "uc.Tab", provider: str) -> dict[str, Any]:
             let finalSignal = false;
 
             if (provider === 'chatgpt') {{
-                const turns = Array.from(document.querySelectorAll('section[data-testid^="conversation-turn-"]'));
-                const assistants = turns.filter(turn => turn.querySelector('[data-message-author-role="assistant"]'));
-                const last = assistants.at(-1);
+                {CHATGPT_TURNS_JS}
+                const last = chatgptTurns().assistants.at(-1);
                 active = active || anyVisible('[data-testid="stop-button"]');
-                finalSignal = !!last && Array.from(last.querySelectorAll(
-                    'button[data-testid="copy-turn-action-button"][aria-label="Copy response"]'
-                )).some(visible);
+                finalSignal = chatgptFinalSignal(last, visible);
                 const continueGenerating = buttons.some(button => /continue generating/i.test(`${{button.getAttribute('aria-label') || ''}} ${{button.innerText || ''}}`));
                 active = active || continueGenerating;
             }} else if (provider === 'claude') {{
@@ -2466,10 +2729,7 @@ async def extract_accessibility_response(
 ) -> str:
     """Extract the rendered answer after the submitted prompt from the AX tree."""
     page_text, _ = await get_accessibility_page_text(tab)
-    marker_index = page_text.rfind(expected_marker)
-    if marker_index < 0:
-        return ""
-    answer = page_text[marker_index + len(expected_marker):].strip()
+    answer = answer_after_prompt(page_text, expected_marker)
     if provider == "deepseek":
         for trailer in ("\nMessage DeepSeek", "\nAI-generated, for reference only"):
             trailer_index = answer.find(trailer)
@@ -2622,7 +2882,17 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
             (() => {
                 const assistants = Array.from(document.querySelectorAll('div.chat-assistant'));
                 const last = assistants[assistants.length - 1];
-                return last ? last.innerText.trim() : '';
+                if (!last) return '';
+                // The thinking chain (collapsed: just "Thought Process") renders
+                // ahead of the answer inside the same message.
+                let text = last.innerText.trim();
+                for (const chain of last.querySelectorAll('.thinking-chain-container')) {
+                    const chainText = (chain.innerText || '').trim();
+                    if (chainText && text.startsWith(chainText)) {
+                        text = text.slice(chainText.length).trim();
+                    }
+                }
+                return text;
             })()
             """)
             return text or ""
@@ -2630,19 +2900,15 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
         elif provider == "chatgpt":
             text = await tab.evaluate("""
             (() => {
-                const turns = Array.from(document.querySelectorAll('section[data-testid^="conversation-turn-"]'));
-                const assistantTurns = turns.filter(t =>
-                    t.querySelector('[data-message-author-role="assistant"]') || t.querySelector('.markdown')
-                );
-                const last = assistantTurns.length ? assistantTurns[assistantTurns.length - 1] : null;
+                /*CHATGPT_TURNS*/
+                const last = chatgptTurns().assistants.at(-1);
                 if (!last) {
                     const markdowns = Array.from(document.querySelectorAll('.markdown'));
                     return markdowns.length ? markdowns[markdowns.length - 1].innerText.trim() : '';
                 }
-                const el = last.querySelector('[data-message-author-role="assistant"]') || last.querySelector('.markdown');
-                return el ? el.innerText.trim() : '';
+                return last.text.innerText.trim();
             })()
-            """)
+            """.replace("/*CHATGPT_TURNS*/", CHATGPT_TURNS_JS))
             return text or ""
 
         elif provider == "grok":
@@ -2669,7 +2935,24 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
                     const streaming = document.querySelector('[data-is-streaming]');
                     return streaming ? streaming.innerText.trim() : '';
                 }
-                return last.innerText.trim();
+                // Screen-reader headings ("Claude responded:") and the thinking
+                // status row render ahead of the reply inside the same message.
+                let text = last.innerText.trim();
+                const prefixes = Array.from(last.querySelectorAll('.sr-only, [class*="group/status"]'))
+                    .flatMap(el => [el.innerText, el.textContent])
+                    .map(value => (value || '').trim())
+                    .filter(Boolean);
+                let stripped = true;
+                while (stripped) {
+                    stripped = false;
+                    for (const prefix of prefixes) {
+                        if (text.startsWith(prefix)) {
+                            text = text.slice(prefix.length).trim();
+                            stripped = true;
+                        }
+                    }
+                }
+                return text;
             })()
             """)
             return text or ""
@@ -2694,6 +2977,13 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
                 const assistants = Array.from(document.querySelectorAll('.segment.segment-assistant, .segment-assistant'));
                 const last = assistants.length ? assistants[assistants.length - 1] : null;
                 if (!last) return '';
+                // Thinking models render their trace as a .markdown block inside
+                // .thinking-container; only the answer blocks belong in the reply.
+                const answers = Array.from(last.querySelectorAll('.markdown'))
+                    .filter(block => !block.closest('.thinking-container, .toolcall-container'))
+                    .map(block => block.innerText.trim())
+                    .filter(Boolean);
+                if (answers.length) return answers.join('\\n\\n');
                 const content = last.querySelector('.segment-content, .segment-error, .markdown-container');
                 return content ? content.innerText.trim() : last.innerText.trim();
             })()
@@ -2717,37 +3007,72 @@ async def extract_response_text(tab: "uc.Tab", provider: str) -> str:
     return ""
 
 
+PROMPT_MARKER_LABEL = "Required final transport line:"
+
+
+def marker_bounded_answer(page_text: str, marker: str) -> str:
+    """Return the answer that ends with the provider's own completion marker.
+
+    The submitted prompt carries the same marker after PROMPT_MARKER_LABEL,
+    and some providers render the user turn more than once. Only a marker
+    without that label is the provider's; the answer starts after the last
+    prompt copy before it. With no provider marker yet, nothing is returned,
+    so an echoed prompt can never be mistaken for a finished answer.
+    """
+    positions = []
+    index = page_text.find(marker)
+    while index >= 0:
+        positions.append(index)
+        index = page_text.find(marker, index + len(marker))
+
+    def is_prompt_copy(position: int) -> bool:
+        return page_text[:position].rstrip().endswith(PROMPT_MARKER_LABEL)
+
+    provider_markers = [position for position in positions if not is_prompt_copy(position)]
+    if not provider_markers:
+        return ""
+    answer_end = provider_markers[-1]
+    prompt_copies = [
+        position for position in positions
+        if is_prompt_copy(position) and position < answer_end
+    ]
+    if not prompt_copies:
+        return ""
+    answer = page_text[prompt_copies[-1] + len(marker):answer_end].strip()
+    return answer
+
+
+def answer_after_prompt(page_text: str, marker: str) -> str:
+    """Return text after the last prompt copy of the marker, ending at the
+    provider's own marker when one is present. Used where providers render
+    their answer without repeating the marker (DeepSeek's accessibility tree).
+    """
+    prompt_end = -1
+    index = page_text.find(marker)
+    while index >= 0:
+        if page_text[:index].rstrip().endswith(PROMPT_MARKER_LABEL):
+            prompt_end = index + len(marker)
+        index = page_text.find(marker, index + len(marker))
+    if prompt_end < 0:
+        return ""
+    answer = page_text[prompt_end:]
+    provider_marker = answer.find(marker)
+    if provider_marker >= 0:
+        answer = f"{answer[:provider_marker].strip()}\n{marker}"
+    return answer.strip()
+
+
 async def extract_marker_bounded_response(
     tab: "uc.Tab",
     marker: str,
 ) -> str:
     """Extract the answer between the prompt marker and final response marker."""
     try:
-        text = await tab.evaluate(f"""
-        (() => {{
-            const marker = {json.dumps(marker)};
-            const body = document.body?.innerText || '';
-            const markerPositions = [];
-            let markerIndex = body.indexOf(marker);
-            while (markerIndex >= 0) {{
-                markerPositions.push(markerIndex);
-                markerIndex = body.indexOf(marker, markerIndex + marker.length);
-            }}
-            if (!markerPositions.length) return '';
-            let answerStart = 0;
-            if (markerPositions.length >= 2) {{
-                answerStart = markerPositions[markerPositions.length - 2] + marker.length;
-            }} else if (body.includes('Required final transport line:')) {{
-                return '';
-            }}
-            const answerEnd = markerPositions[markerPositions.length - 1];
-            const answer = body.slice(answerStart, answerEnd).trim();
-            return answer ? `${{answer}}\n${{marker}}` : '';
-        }})()
-        """)
-        return text or ""
+        body = await tab.evaluate("document.body?.innerText || ''")
     except Exception:
         return ""
+    answer = marker_bounded_answer(body if isinstance(body, str) else "", marker)
+    return f"{answer}\n{marker}" if answer else ""
 
 
 async def extract_response_text_with_fallback(
@@ -3024,6 +3349,10 @@ def get_session_events_file(session_id: str) -> Path:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     return RUNS_DIR / f"{session_id}.events.jsonl"
 
+def get_session_cancel_file(session_id: str) -> Path:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    return RUNS_DIR / f"{session_id}.cancel"
+
 def load_session_state(session_id: str) -> dict[str, Any] | None:
     path = get_session_file(session_id)
     if not path.exists():
@@ -3209,6 +3538,29 @@ def session_error_result(command: AutomationCommand, reason: str, error: str | N
         "providers": provider_payload,
     }
 
+def session_stopped_result(command: AutomationCommand) -> dict[str, Any]:
+    session_id = command.sessionId or "default_session"
+    browser_mode = normalize_browser_mode(command.browserMode)
+    providers = command.providers or ([command.provider] if command.provider else [])
+    provider_payload = {
+        provider: {
+            "ok": False,
+            "provider": provider,
+            "status": "stopped",
+            "reason": "user_stopped",
+            "error": "Stopped by user.",
+            "browserMode": browser_mode,
+        }
+        for provider in providers
+    }
+    return {
+        "ok": False,
+        "status": "stopped",
+        "sessionId": session_id,
+        "browserMode": browser_mode,
+        "providers": provider_payload,
+    }
+
 async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
     # Kept temporarily for source-history readability; all callers use the
     # unified concurrent implementation below.
@@ -3280,7 +3632,7 @@ async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str,
                     
                 url = rule.get("open", {}).get("url") or rule.get("url") or PROVIDER_URLS.get(p)
                 try:
-                    tab = await find_or_open_tab(browser, url, clean_stale_thread=True)
+                    tab = await open_provider_tab(browser, url, clean_stale_thread=True)
                     log(f"Tab acquired for {p}.")
                     await wait_for_page_ready(tab, timeout=15.0)
                     dismissed = await dismiss_safe_interruptions(tab, rule)
@@ -3294,7 +3646,7 @@ async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str,
                     # Verify input box exists
                     input_selectors = get_selectors(rule.get("input"))
                     log(f"Checking for input box using selectors: {input_selectors}")
-                    input_el = await wait_for_element(tab, input_selectors, timeout=8)
+                    input_el = await find_composer(tab, input_selectors, timeout=8)
                     if input_el:
                         log(f"Input box found for {p}. Status set to ready.")
                         provider_states[p]["status"] = "ready"
@@ -3357,7 +3709,7 @@ async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str,
                 rule = load_rule(p)
                 url = rule.get("open", {}).get("url") or rule.get("url") or PROVIDER_URLS.get(p)
                 try:
-                    tab = await find_or_open_tab(browser, url, clean_stale_thread=True)
+                    tab = await open_provider_tab(browser, url, clean_stale_thread=True)
                     log(f"Tab acquired for sending to {p}.")
                     await wait_for_page_ready(tab, timeout=15.0)
                     dismissed = await dismiss_safe_interruptions(tab, rule)
@@ -3375,7 +3727,7 @@ async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str,
                     
                     input_selectors = get_selectors(rule.get("input"))
                     log(f"Locating input textbox using selectors: {input_selectors}")
-                    input_el = await wait_for_element(tab, input_selectors, timeout=8)
+                    input_el = await find_composer(tab, input_selectors, timeout=8)
                     if not input_el:
                         log(f"Error: Input textbox not found for {p}")
                         provider_states[p]["status"] = "error"
@@ -3518,7 +3870,7 @@ async def _legacy_handle_prompt_session(command: AutomationCommand) -> dict[str,
                 url = rule.get("open", {}).get("url") or rule.get("url") or PROVIDER_URLS.get(p)
                 try:
                     log(f"Polling {p}... Reusing tab in background...")
-                    tab = await find_or_open_tab(
+                    tab = await open_provider_tab(
                         browser,
                         url,
                         clean_stale_thread=False,
@@ -3672,11 +4024,18 @@ async def collect_provider_operations(
 
     tasks = [asyncio.create_task(wrapped(provider)) for provider in providers]
     results: list[tuple[str, dict[str, Any]]] = []
-    for task in asyncio.as_completed(tasks):
-        provider, provider_result = await task
-        results.append((provider, provider_result))
-        if on_result:
-            on_result(provider, provider_result)
+    try:
+        for task in asyncio.as_completed(tasks):
+            provider, provider_result = await task
+            results.append((provider, provider_result))
+            if on_result:
+                on_result(provider, provider_result)
+    finally:
+        unfinished = [task for task in tasks if not task.done()]
+        for task in unfinished:
+            task.cancel()
+        if unfinished:
+            await asyncio.gather(*unfinished, return_exceptions=True)
     return results
 
 
@@ -3708,8 +4067,10 @@ async def preflight_provider(
     try:
         async with semaphore:
             async with asyncio.timeout(PREFLIGHT_TIMEOUT):
-                tab = await find_or_open_tab(browser, url, clean_stale_thread=True)
+                tab = await open_provider_tab(browser, url, clean_stale_thread=True)
+                record_timing("preflight_tab_ready", provider)
                 await wait_for_page_ready(tab, timeout=15.0)
+                record_timing("preflight_page_loaded", provider)
                 dismissed = await dismiss_safe_interruptions(tab, rule)
                 if dismissed:
                     emit_session_event(session_id, {
@@ -3722,11 +4083,23 @@ async def preflight_provider(
                     if _browser_mode == CDP_HIDDEN_EXPERIMENTAL
                     else 20.0
                 )
-                input_el = await wait_for_element(
+                input_el = await find_composer(
                     tab,
                     get_selectors(rule.get("input")),
-                    timeout=input_timeout,
+                    timeout=EARLY_WAKE_AFTER_SECONDS,
                 )
+                if not input_el:
+                    # Some SPAs defer hydration until a real activation even
+                    # with focus emulation; one wake is cheaper than waiting
+                    # out the full window.
+                    log(f"[{provider}] Composer not ready after {EARLY_WAKE_AFTER_SECONDS:.0f}s; waking tab once.")
+                    record_timing("preflight_early_wake", provider)
+                    tab = await wake_tab(browser, tab)
+                    input_el = await find_composer(
+                        tab,
+                        get_selectors(rule.get("input")),
+                        timeout=max(input_timeout - EARLY_WAKE_AFTER_SECONDS, 5.0),
+                    )
 
                 if input_el:
                     provider_error = await get_provider_page_error_reason(
@@ -3743,8 +4116,9 @@ async def preflight_provider(
                             ),
                         )
                         return state, None
+                    record_timing("preflight_composer_found", provider)
                     await prepare_provider_composer(tab, provider)
-                    input_el = await wait_for_element(
+                    input_el = await find_composer(
                         tab,
                         get_selectors(rule.get("input")),
                         timeout=5.0,
@@ -3817,14 +4191,13 @@ async def capture_submitted_provider(
     tab = context["tab"]
     rule = context["rule"]
     state = provider_states[provider]
-    timeout_seconds = PROVIDER_TIMEOUTS.get(provider, 120.0)
     submission_prompt, expected_marker, strip_marker = completion_contract(
         prompt,
         session_id,
     )
 
     try:
-        async with asyncio.timeout(timeout_seconds):
+        async with asyncio.timeout(None):
             async with submission_semaphore:
                 submitted = await send_prompt_on_loaded_tab(
                     tab,
@@ -3846,10 +4219,15 @@ async def capture_submitted_provider(
                     tab,
                     provider,
                     before_sig,
-                    timeout=min(45.0, timeout_seconds),
+                    timeout=RESPONSE_START_WAKE_SECONDS,
                     expected_marker=expected_marker,
                 )
                 if not new_response_detected:
+                    page_error = await get_provider_page_error_reason(tab, provider)
+                    if page_error:
+                        raise ProviderPageError(page_error)
+                    log(f"[{provider}] No new turn after {RESPONSE_START_WAKE_SECONDS:.0f}s; waking tab.")
+                    record_timing("response_start_wake", provider)
                     tab = await wake_tab(context["browser"], tab)
                     await wait_for_page_ready(tab, timeout=10.0)
 
@@ -3871,10 +4249,12 @@ async def capture_submitted_provider(
                     tab,
                     provider,
                     rule=rule,
-                    timeout=min(60.0, timeout_seconds),
+                    timeout=60.0,
                     expected_marker=expected_marker,
                 )
                 if not completion_confirmed:
+                    log(f"[{provider}] Still generating after another 60s; waking tab and continuing.")
+                    record_timing("completion_wake", provider)
                     tab = await wake_tab(context["browser"], tab)
                     await wait_for_page_ready(tab, timeout=10.0)
 
@@ -3974,54 +4354,23 @@ async def capture_submitted_provider(
             error="Provider returned a terminal error instead of a response.",
         )
         return state
-    except TimeoutError:
-        try:
-            activity = await get_response_activity(tab, provider)
-            capture_rule = rule.get("capture") or rule.get("copy") or {}
-            text, capture_method = await extract_response_text_with_fallback(
-                tab, provider, capture_rule, prompt=submission_prompt
-            )
-            marker_verified = bool(text and expected_marker in text)
-            if text and (marker_verified or activity["final_signal"]):
-                if strip_marker:
-                    text = remove_completion_marker(text, expected_marker)
-                state.update(
-                    ok=True,
-                    status="success",
-                    text=text,
-                    captureMethod=capture_method,
-                    promptEchoVerified=True,
-                    newTurnVerified=True,
-                    error=None,
-                    reason=None,
-                )
-                emit_session_event(session_id, {
-                    "kind": "response_captured",
-                    "provider": provider,
-                    "promptNodeId": session_id,
-                    "text": text,
-                    "captureMethod": capture_method,
-                    "newTurnVerified": True,
-                })
-                return state
-        except Exception:
-            pass
+    except asyncio.CancelledError:
         state.update(
             ok=False,
-            status="error",
-            reason=f"provider_timeout_{timeout_seconds}s",
-            error=f"Provider operation exceeded its {timeout_seconds:.0f}-second deadline.",
+            status="stopped",
+            reason="user_stopped",
+            error="Stopped by user.",
         )
-        return state
+        raise
     except Exception as exc:
         state.update(ok=False, status="error", reason=str(exc), error=str(exc))
         return state
     finally:
-        if not state.get("ok", False):
+        if not state.get("ok", False) and state.get("reason") != "user_stopped":
             await capture_failure_fixture(tab, provider, session_id, rule, state)
 
 
-async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
+async def _run_prompt_session(command: AutomationCommand) -> dict[str, Any]:
     """Run a session with concurrent preflight, submission, and independent capture."""
     session_id = command.sessionId or "default_session"
     existing = load_session_state(session_id) if command.command == "continue_prompt_session" else None
@@ -4059,36 +4408,61 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
         })
 
     preflight_semaphore = asyncio.Semaphore(PROVIDER_CONCURRENCY)
+    submission_semaphore = asyncio.Semaphore(SUBMISSION_CONCURRENCY)
+    preflight_failed: set[str] = set()
 
-    async def run_preflight(provider: str) -> dict[str, Any]:
+    async def run_preflight(provider: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
         provider_state, context = await preflight_provider(
             browser, provider, session_id, preflight_semaphore
         )
-        return {"state": provider_state, "context": context}
+        if context is None and provider_state.get("reason") == "preflight_timeout":
+            # A hung navigation is usually transient; one fresh attempt is far
+            # cheaper than failing the provider for the whole session.
+            log(f"[{provider}] Preflight timed out; retrying once.")
+            record_timing("preflight_retry", provider)
+            provider_state, context = await preflight_provider(
+                browser, provider, session_id, preflight_semaphore
+            )
+        return provider_state, context
 
-    contexts: dict[str, dict[str, Any]] = {}
-    def preflight_completed(provider: str, payload: dict[str, Any]) -> None:
-        provider_states[provider] = payload["state"]
+    async def run_provider(provider: str) -> dict[str, Any]:
+        # Each provider moves from preflight straight to submission, so a slow
+        # or failing provider never delays the ones that are already ready.
+        provider_state, context = await run_preflight(provider)
+        provider_states[provider] = provider_state
+        provider_state["browserMode"] = browser_mode
+        save_session_state(session_id, state)
+        if context is None:
+            preflight_failed.add(provider)
+            return provider_state
+        state["phase"] = "running"
+        return await capture_submitted_provider(
+            context,
+            prompt,
+            session_id,
+            provider_states,
+            submission_semaphore,
+        )
+
+    def provider_completed(provider: str, provider_state: dict[str, Any]) -> None:
+        provider_states[provider] = provider_state
         provider_states[provider]["browserMode"] = browser_mode
-        if payload["context"] is not None:
-            contexts[provider] = payload["context"]
-        else:
+        if not provider_state.get("ok", False):
             emit_session_event(session_id, {
                 "kind": "provider_failed",
                 "provider": provider,
                 "promptNodeId": command.promptNodeId or session_id,
-                "status": payload["state"].get("status"),
-                "reason": payload["state"].get("reason"),
-                "error": payload["state"].get("error"),
+                "status": provider_state.get("status"),
+                "reason": provider_state.get("reason"),
+                "error": provider_state.get("error"),
                 "browserMode": browser_mode,
             })
         save_session_state(session_id, state)
 
-    await collect_provider_operations(providers, run_preflight, on_result=preflight_completed)
+    await collect_provider_operations(providers, run_provider, on_result=provider_completed)
 
-    ready_providers = ready_provider_ids(providers, provider_states)
-    if not ready_providers:
-        state["phase"] = "completed"
+    state["phase"] = "completed"
+    if providers and preflight_failed.issuperset(providers):
         state["ok"] = False
         save_session_state(session_id, state)
         status = "login_required" if any(
@@ -4102,36 +4476,6 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
             "providers": provider_states,
         }
 
-    state["phase"] = "running"
-    save_session_state(session_id, state)
-    submission_semaphore = asyncio.Semaphore(SUBMISSION_CONCURRENCY)
-
-    async def run_provider(provider: str) -> dict[str, Any]:
-        return await capture_submitted_provider(
-            contexts[provider],
-            prompt,
-            session_id,
-            provider_states,
-            submission_semaphore,
-        )
-
-    def provider_completed(provider: str, provider_state: dict[str, Any]) -> None:
-        provider_states[provider] = provider_state
-        if not provider_state.get("ok", False):
-            emit_session_event(session_id, {
-                "kind": "provider_failed",
-                "provider": provider,
-                "promptNodeId": command.promptNodeId or session_id,
-                "status": provider_state.get("status"),
-                "reason": provider_state.get("reason"),
-                "error": provider_state.get("error"),
-                "browserMode": browser_mode,
-            })
-        save_session_state(session_id, state)
-
-    await collect_provider_operations(ready_providers, run_provider, on_result=provider_completed)
-
-    state["phase"] = "completed"
     state["ok"], final_status = council_outcome(providers, provider_states)
     save_session_state(session_id, state)
     return {
@@ -4141,6 +4485,25 @@ async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
         "browserMode": browser_mode,
         "providers": provider_states,
     }
+
+async def handle_prompt_session(command: AutomationCommand) -> dict[str, Any]:
+    """Run until providers finish or the app writes an explicit stop marker."""
+    session_id = command.sessionId or "default_session"
+    cancel_file = get_session_cancel_file(session_id)
+    session_task = asyncio.create_task(_run_prompt_session(command))
+    try:
+        while not session_task.done():
+            if cancel_file.exists():
+                session_task.cancel()
+                try:
+                    await session_task
+                except asyncio.CancelledError:
+                    pass
+                return session_stopped_result(command)
+            await asyncio.sleep(0.25)
+        return await session_task
+    finally:
+        cancel_file.unlink(missing_ok=True)
 
 
 async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
@@ -4176,7 +4539,7 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
     try:
         browser = await get_browser(browser_mode=browser_mode)
         async with FileLock("nodriver_tab_navigation", timeout=90.0):
-            tab = await find_or_open_tab(browser, provider_url, clean_stale_thread=(command.command != "wait_for_response" and command.command != "copy_latest_response"))
+            tab = await open_provider_tab(browser, provider_url, clean_stale_thread=(command.command != "wait_for_response" and command.command != "copy_latest_response"))
 
             # Wait a moment for page load
             await wait_for_page_ready(tab, timeout=15.0)
@@ -4184,7 +4547,7 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
             # Open Provider Command
             if command.command == "open_provider":
                 input_selectors = get_selectors(rule.get("input"))
-                input_el = await wait_for_element(tab, input_selectors, timeout=15)
+                input_el = await find_composer(tab, input_selectors, timeout=15)
                 if not input_el:
                     is_login_page = False
                     try:
@@ -4222,7 +4585,7 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
                 await dismiss_safe_interruptions(tab, rule)
 
                 input_selectors = get_selectors(rule.get("input"))
-                input_el = await wait_for_element(tab, input_selectors, timeout=15)
+                input_el = await find_composer(tab, input_selectors, timeout=15)
                 if not input_el:
                     is_login_page = False
                     try:
@@ -4305,7 +4668,7 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
                 # Try 3: If not submitted yet, try pressing Enter key
                 if not prompt_submitted:
                     input_selectors = get_selectors(rule.get("input"))
-                    input_el = await wait_for_element(tab, input_selectors, timeout=2)
+                    input_el = await find_composer(tab, input_selectors, timeout=2)
                     if input_el:
                         try:
                             await input_el.focus()
@@ -4321,7 +4684,7 @@ async def run_automation_flow(command: "AutomationCommand") -> dict[str, Any]:
                 # Try 4: If not submitted yet, try JS KeyboardEvent dispatch
                 if not prompt_submitted:
                     input_selectors = get_selectors(rule.get("input"))
-                    input_el = await wait_for_element(tab, input_selectors, timeout=2)
+                    input_el = await find_composer(tab, input_selectors, timeout=2)
                     if input_el:
                         try:
                             await input_el.focus()

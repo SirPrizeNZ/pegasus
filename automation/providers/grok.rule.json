@@ -8,8 +8,8 @@
   "input": {
     "confidence": "green",
     "selectors": [
-      "div[aria-label=\"Ask Grok anything\"][role=\"textbox\"][contenteditable=\"true\"]",
-      ".tiptap.ProseMirror[contenteditable=\"true\"][aria-label=\"Ask Grok anything\"]"
+      ".tiptap.ProseMirror[contenteditable=\"true\"][aria-label=\"Ask Grok anything\"]",
+      "div[contenteditable=\"true\"][aria-label=\"Ask Grok anything\"]"
     ],
     "notes": "Stable aria-label found."
   },

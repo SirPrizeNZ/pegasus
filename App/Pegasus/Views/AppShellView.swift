@@ -957,6 +957,8 @@ private struct PromptInputView: View {
     let onRemoveProvider: (Provider.ID) -> Void
     var onSend: () -> Void
     @State private var isFocused: Bool = false
+    @State private var activeRunTask: Task<Void, Never>?
+    @State private var activeRunNodeID: UUID?
     private let composerInset: CGFloat = 16
     private let maxEditorHeight: CGFloat = 214
 
@@ -1068,12 +1070,17 @@ private struct PromptInputView: View {
                     .allowsHitTesting(false)
                 }
                 
-                let isDisabled = promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.selectedProviders.isEmpty
-                Button(action: sendPrompt) {
-                    Image(systemName: "arrow.up")
+                let isRunning = activeRunTask != nil
+                let isDisabled = !isRunning && (
+                    promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    session.selectedProviders.isEmpty
+                )
+                Button(action: isRunning ? stopPrompt : sendPrompt) {
+                    Image(systemName: isRunning ? "stop.fill" : "arrow.up")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.black)
                 }
+                .accessibilityLabel(isRunning ? "Stop" : "Send")
                 .buttonStyle(.plain)
                 .frame(width: 32, height: 32)
                 .background(Color.white)
@@ -1105,7 +1112,9 @@ private struct PromptInputView: View {
 
     private func sendPrompt() {
         let cleanPrompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanPrompt.isEmpty, !session.selectedProviders.isEmpty else { return }
+        guard activeRunTask == nil,
+              !cleanPrompt.isEmpty,
+              !session.selectedProviders.isEmpty else { return }
         if session.promptNodes.isEmpty || session.title.isEmpty || session.title == CouncilSession.defaultTitle {
             session.title = CouncilSession.inferredTitle(from: cleanPrompt)
         }
@@ -1147,9 +1156,12 @@ private struct PromptInputView: View {
 
         let nodeId = newNode.id
         let selectedList = session.selectedProviders
+        let bridge = AutomationBridge()
+        bridge.resetSessionCancellation(sessionId: nodeId.uuidString)
+        activeRunNodeID = nodeId
         let progressTask = startLiveProgressMonitor(nodeId: nodeId, providers: selectedList)
         
-        Task {
+        activeRunTask = Task {
             let finalPrompt = PromptComposer.composePrompt(for: newNode, in: session)
             let command = AutomationCommand(
                 command: .runPromptSession,
@@ -1162,10 +1174,14 @@ private struct PromptInputView: View {
                 browserMode: AutomationBrowserMode.selected
             )
             
-            let sessionResult = await AutomationBridge().sendSession(command)
+            let sessionResult = await bridge.sendSession(command)
             progressTask.cancel()
             
             await MainActor.run {
+                if self.activeRunNodeID == nodeId {
+                    self.activeRunTask = nil
+                    self.activeRunNodeID = nil
+                }
                 guard let currentNIdx = self.session.promptNodes.firstIndex(where: { $0.id == nodeId }) else { return }
                 
                 for rIdx in 0..<self.session.promptNodes[currentNIdx].responses.count {
@@ -1209,6 +1225,11 @@ private struct PromptInputView: View {
                 }
             }
         }
+    }
+
+    private func stopPrompt() {
+        guard let activeRunNodeID else { return }
+        AutomationBridge().cancelSession(sessionId: activeRunNodeID.uuidString)
     }
     
     private func startLiveProgressMonitor(nodeId: UUID, providers: [String]) -> Task<Void, Never> {

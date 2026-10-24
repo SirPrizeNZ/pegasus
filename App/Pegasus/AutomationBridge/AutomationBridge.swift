@@ -28,29 +28,33 @@ private actor PersistentAutomationWorker {
     func request(
         _ commandData: Data,
         workerURL: URL,
-        timeout: TimeInterval
+        timeout: TimeInterval?
     ) throws -> Data {
         try ensureRunning(workerURL: workerURL)
         let startedAt = Date()
         let watchedProcess = process
-        let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        watchdog.schedule(deadline: .now() + timeout)
-        watchdog.setEventHandler {
-            if watchedProcess?.isRunning == true {
-                watchedProcess?.terminate()
+        let watchdog: DispatchSourceTimer? = timeout.map { deadline in
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.schedule(deadline: .now() + deadline)
+            timer.setEventHandler {
+                if watchedProcess?.isRunning == true {
+                    watchedProcess?.terminate()
+                }
             }
+            timer.resume()
+            return timer
         }
-        watchdog.resume()
 
         do {
             let response = try writeAndRead(commandData)
-            watchdog.cancel()
+            watchdog?.cancel()
             return response
         } catch {
-            watchdog.cancel()
+            watchdog?.cancel()
             stop()
             try? ensureRunning(workerURL: workerURL)
-            if Date().timeIntervalSince(startedAt) >= timeout - 0.25 {
+            if let timeout,
+               Date().timeIntervalSince(startedAt) >= timeout - 0.25 {
                 throw PersistentWorkerError.workerTimedOut
             }
             throw error
@@ -198,6 +202,28 @@ struct AutomationBridge {
             .appendingPathComponent("\(sessionId).events.jsonl")
     }
 
+    private func sessionCancellationURL(sessionId: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("Pegasus", isDirectory: true)
+            .appendingPathComponent("Runs", isDirectory: true)
+            .appendingPathComponent("\(sessionId).cancel")
+    }
+
+    func resetSessionCancellation(sessionId: String) {
+        try? FileManager.default.removeItem(
+            at: sessionCancellationURL(sessionId: sessionId)
+        )
+    }
+
+    func cancelSession(sessionId: String) {
+        let url = sessionCancellationURL(sessionId: sessionId)
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        _ = FileManager.default.createFile(atPath: url.path, contents: Data())
+    }
+
     init(workerURL: URL? = nil) {
         if let workerURL {
             self.workerURL = workerURL
@@ -246,7 +272,7 @@ struct AutomationBridge {
             let resultData = try await PersistentAutomationWorker.shared.request(
                 commandData,
                 workerURL: workerURL,
-                timeout: 900
+                timeout: nil
             )
             return try JSONDecoder().decode(AutomationSessionResult.self, from: resultData)
         } catch {

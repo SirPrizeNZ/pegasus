@@ -9,9 +9,8 @@
     "confidence": "green",
     "selectors": [
       "textarea.message-input-textarea",
-      "textarea[placeholder*=\"Qwen\"]",
-      "textarea",
-      "div[contenteditable=\"true\"]"
+      "textarea[placeholder=\"How can I help you today?\"]",
+      "textarea[placeholder*=\"Qwen\"]"
     ],
     "notes": "Common textarea and contenteditable selectors."
   },
